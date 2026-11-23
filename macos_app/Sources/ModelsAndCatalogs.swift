@@ -1165,6 +1165,26 @@ enum LocalRuntimePaths {
         appSupportDir.appendingPathComponent("venv", isDirectory: true)
     }
 
+    static func findRustBridgeBinary() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if env["EASYCOLAB_USE_PYTHON_BRIDGE"] == "1" {
+            return nil
+        }
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let exeDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(exeDir.appendingPathComponent("easycolab-bridge").path)
+        }
+        if let resDir = Bundle.main.resourceURL {
+            candidates.append(resDir.appendingPathComponent("easycolab-bridge").path)
+        }
+        if let repo = repoRootIfPresent {
+            candidates.append(repo.appendingPathComponent("rust/easycolab-bridge/target/release/easycolab-bridge").path)
+            candidates.append(repo.appendingPathComponent("rust/easycolab-bridge/target/debug/easycolab-bridge").path)
+        }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
     static func subprocessEnvironmentWithSystemProxy() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUTF8"] = "1"

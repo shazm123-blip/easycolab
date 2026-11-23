@@ -73,9 +73,22 @@ class ViewModelServicesMixin:
         """
         bridge_py = resolve_resource_path("colab_bridge.py")
 
-        # 1. Direct filesystem check for bundled embeddable runtime (works regardless of sys.frozen)
+        # 0. Native Rust easycolab-bridge binary (zero Python venv overhead, optional Python fallback)
         exe_dir = Path(sys.executable).resolve().parent
         pkg_parent = Path(__file__).resolve().parent.parent
+        if os.environ.get("EASYCOLAB_USE_PYTHON_BRIDGE") != "1":
+            bin_name = "easycolab-bridge.exe" if sys.platform == "win32" else "easycolab-bridge"
+            rust_candidates = [
+                exe_dir / bin_name,
+                exe_dir / "_internal" / bin_name,
+                pkg_parent / "rust" / "easycolab-bridge" / "target" / "release" / bin_name,
+                pkg_parent / "rust" / "easycolab-bridge" / "target" / "debug" / bin_name,
+            ]
+            for rbin in rust_candidates:
+                if rbin.is_file() and (sys.platform == "win32" or os.access(rbin, os.X_OK)):
+                    return [str(rbin)]
+
+        # 1. Direct filesystem check for bundled embeddable runtime (works regardless of sys.frozen)
         env_internal = os.environ.get("EASYCOLAB_INTERNAL_DIR", "").strip()
         embedded_candidates = [
             pkg_parent / "runtime" / "python.exe",

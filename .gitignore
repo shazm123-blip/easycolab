@@ -73,3 +73,8 @@ models/
 *.wav
 *.gguf
 *.safetensors
+
+# Rust Build Artifacts
+target/
+rust/**/target/
+

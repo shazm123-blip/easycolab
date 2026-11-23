@@ -18,6 +18,20 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
+# 0. 编译原生 Rust Bridge (easycolab-bridge) 并内置到 Contents/MacOS（无 Python venv 依赖）
+RUST_BRIDGE_MANIFEST="${PROJECT_ROOT}/rust/easycolab-bridge/Cargo.toml"
+if command -v cargo >/dev/null 2>&1 && [ -f "${RUST_BRIDGE_MANIFEST}" ]; then
+    echo "Building native Rust easycolab-bridge..."
+    if ! cargo build --release --offline --manifest-path "${RUST_BRIDGE_MANIFEST}"; then
+        cargo build --release --manifest-path "${RUST_BRIDGE_MANIFEST}"
+    fi
+    RUST_BRIDGE_BIN="${PROJECT_ROOT}/rust/easycolab-bridge/target/release/easycolab-bridge"
+    if [ -f "${RUST_BRIDGE_BIN}" ]; then
+        cp -f "${RUST_BRIDGE_BIN}" "${MACOS_DIR}/easycolab-bridge"
+        chmod +x "${MACOS_DIR}/easycolab-bridge"
+    fi
+fi
+
 # 内置服务端与桥接资源，支持将 EasyColab.app 独立拖入 /Applications 开箱即用
 for res_file in "VERSION" "app.py" "runtime_auth.py" "comfy_local_proxy.py" "colab_bridge.py" "EasyColab_Server.ipynb" "requirements.txt"; do
     if [ -f "${PROJECT_ROOT}/${res_file}" ]; then

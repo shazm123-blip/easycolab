@@ -195,18 +195,27 @@ extension StudioViewModel {
         return ""
     }
 
+    func resolveBridgeExecutable(installPythonIfMissing: Bool) async -> (executable: String, prefixArgs: [String])? {
+        if let rustBin = LocalRuntimePaths.findRustBridgeBinary() {
+            return (rustBin, [])
+        }
+        guard let pyBin = await ensureBridgePythonBin(installIfMissing: installPythonIfMissing) else {
+            return nil
+        }
+        return (pyBin, [self.bridgeScript])
+    }
+
     func runBridgeCommand(_ args: [String], installIfMissing: Bool = false) async -> String {
-        guard let pyBin = await ensureBridgePythonBin(installIfMissing: installIfMissing) else {
+        guard let (execBin, prefixArgs) = await resolveBridgeExecutable(installPythonIfMissing: installIfMissing) else {
             return ""
         }
-        let script = self.bridgeScript
         let childEnv = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: pyBin)
+                proc.executableURL = URL(fileURLWithPath: execBin)
                 proc.environment = childEnv
-                proc.arguments = [script] + args
+                proc.arguments = prefixArgs + args
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 proc.standardOutput = outPipe
@@ -448,22 +457,21 @@ extension StudioViewModel {
             "[Colab-CLI] Starting headless 1-click wake (\(wakeGPUChoice) GPU)..."
         )]
 
-        guard let pyBin = await ensureBridgePythonBin(installIfMissing: true) else {
+        guard let (execBin, prefixArgs) = await resolveBridgeExecutable(installPythonIfMissing: true) else {
             isWakingColab = false
             return
         }
-        let script = self.bridgeScript
         let gpu = self.wakeGPUChoice
         let password = UUID().uuidString + UUID().uuidString
         let idleMin = self.idleTimeoutMinutes
         let appPy = self.appPyPath
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pyBin)
+        proc.executableURL = URL(fileURLWithPath: execBin)
         proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy().merging([
             "EASYCOLAB_ADMIN_PASSWORD": password,
             "EASYCOLAB_IDLE_TIMEOUT_MINUTES": "\(idleMin)"
         ]) { _, new in new }
-        proc.arguments = [script, "wake", "--gpu", gpu, "--app-py", appPy]
+        proc.arguments = prefixArgs + ["wake", "--gpu", gpu, "--app-py", appPy]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
@@ -571,7 +579,7 @@ extension StudioViewModel {
         isStartingKeepaliveDaemon = true
         defer { isStartingKeepaliveDaemon = false }
 
-        guard let pyBin = await ensureBridgePythonBin(installIfMissing: false) else { return }
+        guard let (execBin, prefixArgs) = await resolveBridgeExecutable(installPythonIfMissing: false) else { return }
         guard cliLoggedIn, isConnected, !isWakingColab else { return }
         if let existing = keepaliveDaemonProcess, existing.isRunning {
             return
@@ -580,9 +588,9 @@ extension StudioViewModel {
         stopKeepaliveDaemon()
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pyBin)
+        proc.executableURL = URL(fileURLWithPath: execBin)
         proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
-        proc.arguments = [self.bridgeScript, "keepalive_daemon"]
+        proc.arguments = prefixArgs + ["keepalive_daemon"]
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         proc.standardInput = stdinPipe
@@ -969,8 +977,9 @@ extension StudioViewModel {
         let targetRaw = comfyPublicURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let fallbackURL = URL(string: targetRaw), !targetRaw.isEmpty else { return }
         let password = adminPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rustBin = LocalRuntimePaths.findRustBridgeBinary()
         let proxyScript = comfyLocalProxyScript
-        guard !password.isEmpty, FileManager.default.fileExists(atPath: proxyScript) else {
+        guard !password.isEmpty, (rustBin != nil || FileManager.default.fileExists(atPath: proxyScript)) else {
             NSWorkspace.shared.open(fallbackURL)
             return
         }
@@ -987,7 +996,15 @@ extension StudioViewModel {
 
         stopComfyLocalProxy()
         Task { @MainActor in
-            guard let pyBin = await ensureBridgePythonBin(installIfMissing: false) else {
+            let execBin: String
+            let execArgs: [String]
+            if let rustBin {
+                execBin = rustBin
+                execArgs = ["comfy_proxy", "--target", targetRaw, "--port", "0", "--password-stdin"]
+            } else if let pyBin = await ensureBridgePythonBin(installIfMissing: false) {
+                execBin = pyBin
+                execArgs = [proxyScript, "--target", targetRaw, "--port", "0", "--password-stdin"]
+            } else {
                 NSWorkspace.shared.open(fallbackURL)
                 return
             }
@@ -995,9 +1012,9 @@ extension StudioViewModel {
             let launchResult: (Process, Int)? = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: pyBin)
+                    proc.executableURL = URL(fileURLWithPath: execBin)
                     proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
-                    proc.arguments = [proxyScript, "--target", targetRaw, "--port", "0", "--password-stdin"]
+                    proc.arguments = execArgs
                     let inPipe = Pipe()
                     let outPipe = Pipe()
                     let errPipe = Pipe()
