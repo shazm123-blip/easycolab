@@ -705,7 +705,7 @@ class ColabNativeBridge private constructor(context: Context) {
 
     private suspend fun buildRcloneDriveConf(): String? {
         val creds = try { validAccessToken() } catch (_: Exception) { return null }
-        if (creds.refreshToken.isEmpty()) return null
+        if (creds.refreshToken.isEmpty() || creds.clientId.startsWith("764086051850-")) return null
         val driveScope = when {
             creds.scopes.any { it.endsWith("/drive") } -> "drive"
             creds.scopes.any { it.contains("drive.file") } -> "drive.file"
@@ -1155,7 +1155,7 @@ else:
                     try {
                         executeCodeOnKernel(
                             updated,
-                            "import pathlib; pathlib.Path('/tmp/.easycolab_client_hb').touch(); _easycolab_hb = 1",
+                            "import pathlib; pathlib.Path('/tmp/.easycolab_proxy_hb').touch(); _easycolab_hb = 1",
                             timeoutMs = 12_000L
                         )
                     } catch (_: Exception) {

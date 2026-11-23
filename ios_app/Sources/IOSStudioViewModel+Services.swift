@@ -542,14 +542,16 @@ extension IOSStudioViewModel {
         if !silent {
             statusMessage = L("正在连接并同步云端 GPU 状态...", "Connecting & syncing cloud GPU status...")
         }
+        let isHeavyTaskActive = isGenerating || isLoadingModel || isDownloadingWeights
         do {
             var req = URLRequest(url: url)
-            req.timeoutInterval = isGenerating ? 28 : 20
+            req.timeoutInterval = isHeavyTaskActive ? 28 : 20
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
                 consecutiveStatusFailures += 1
-                if !silent || consecutiveStatusFailures >= 6 {
+                let limit = isHeavyTaskActive ? 10 : 6
+                if !silent || consecutiveStatusFailures >= limit {
                     resetStaleRemoteRuntimeState(reason: L("云端连接不可用 (HTTP \(code))，实例可能已休眠或释放。", "Cloud runtime unreachable (HTTP \(code))."))
                 }
                 return
@@ -565,9 +567,10 @@ extension IOSStudioViewModel {
             }
         } catch {
             consecutiveStatusFailures += 1
+            let limit = isHeavyTaskActive ? 10 : 6
             if !silent {
                 resetStaleRemoteRuntimeState(reason: L("连接失败: \(error.localizedDescription)", "Connection failed: \(error.localizedDescription)"))
-            } else if consecutiveStatusFailures >= 6 && isConnected {
+            } else if consecutiveStatusFailures >= limit && isConnected {
                 resetStaleRemoteRuntimeState(reason: L("与云端连接中断，可点「连接」重试。", "Lost connection to cloud server."))
             }
         }
@@ -584,7 +587,8 @@ extension IOSStudioViewModel {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 tick += 1
                 if isConnected {
-                    if !isGenerating || tick % 5 == 0 {
+                    let isHeavyTask = isGenerating || isLoadingModel || isDownloadingWeights
+                    if !isHeavyTask || tick % 5 == 0 {
                         await checkColabStatus(silent: true)
                     }
                 } else if !normalizedBaseURL.isEmpty && tick % 4 == 0 {
@@ -593,7 +597,7 @@ extension IOSStudioViewModel {
 
                 if tick % 16 == 0 && cliLoggedIn && !isWakingColab {
                     let shouldKeepalive = isConnected && (
-                        isGenerating || isDownloadingWeights || isLoadingModel || comfyRunning || comfyStarting || comfyQueueRunning > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
+                        isGenerating || isDownloadingWeights || isLoadingModel || comfyStarting || comfyQueueRunning > 0 || comfyQueuePending > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
                     )
                     if shouldKeepalive {
                         let st = await ColabNativeBridge.shared.keepalive()
@@ -649,8 +653,9 @@ extension IOSStudioViewModel {
             ])
             let (data, _) = try await URLSession.shared.data(for: req)
             applyStatusResponse(try JSONDecoder().decode(ColabStatusResponse.self, from: data))
-            while isDownloadingWeights {
+            while isDownloadingWeights && isConnected {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !isConnected { break }
                 if let sURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
                    let (sData, _) = try? await URLSession.shared.data(from: sURL),
                    let sDec = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
@@ -696,8 +701,9 @@ extension IOSStudioViewModel {
             ])
             let (data, _) = try await URLSession.shared.data(for: req)
             applyStatusResponse(try JSONDecoder().decode(ColabStatusResponse.self, from: data))
-            while isLoadingModel {
+            while isLoadingModel && isConnected {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !isConnected { break }
                 if let sURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
                    let (sData, _) = try? await URLSession.shared.data(from: sURL),
                    let sDec = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {

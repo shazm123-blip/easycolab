@@ -86,44 +86,72 @@ extension StudioViewModel {
             "[Local Init] Installing google-colab-cli dependencies in ~/Library/Application Support/EasyColab/venv..."
         ))
 
-        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
-            let mkProc = Process()
-            mkProc.executableURL = URL(fileURLWithPath: sysPy)
-            mkProc.arguments = ["-m", "venv", venvDir.path]
-            mkProc.standardOutput = Pipe()
-            mkProc.standardError = Pipe()
-            do {
-                try mkProc.run()
-                mkProc.waitUntilExit()
-                guard mkProc.terminationStatus == 0 else { return false }
-            } catch {
-                return false
-            }
+        let childEnv = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
+        let (ok, pipErr) = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, String), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let mkProc = Process()
+                mkProc.executableURL = URL(fileURLWithPath: sysPy)
+                mkProc.environment = childEnv
+                mkProc.arguments = ["-m", "venv", venvDir.path]
+                let mkErrPipe = Pipe()
+                mkProc.standardOutput = Pipe()
+                mkProc.standardError = mkErrPipe
+                do {
+                    try mkProc.run()
+                    let mkErrData = mkErrPipe.fileHandleForReading.readDataToEndOfFile()
+                    mkProc.waitUntilExit()
+                    guard mkProc.terminationStatus == 0 else {
+                        let msg = String(data: mkErrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        continuation.resume(returning: (false, String(msg.suffix(240))))
+                        return
+                    }
+                } catch {
+                    continuation.resume(returning: (false, error.localizedDescription))
+                    return
+                }
 
-            let pipProc = Process()
-            pipProc.executableURL = URL(fileURLWithPath: venvPy)
-            if hasReqFile {
-                pipProc.arguments = ["-m", "pip", "install", "-q", "--upgrade", "pip", "-r", reqFile]
-            } else {
-                pipProc.arguments = [
-                    "-m", "pip", "install", "-q", "--upgrade", "pip",
-                    "google-colab-cli>=0.7.5",
-                    "google-auth>=2.28.0",
-                    "google-auth-oauthlib>=1.2.0",
-                    "requests>=2.31.0",
-                    "websocket-client>=1.7.0"
-                ]
+                let pipProc = Process()
+                pipProc.executableURL = URL(fileURLWithPath: venvPy)
+                pipProc.environment = childEnv
+                if hasReqFile {
+                    pipProc.arguments = ["-m", "pip", "install", "-q", "--upgrade", "pip", "-r", reqFile]
+                } else {
+                    pipProc.arguments = [
+                        "-m", "pip", "install", "-q", "--upgrade", "pip",
+                        "google-colab-cli>=0.7.5",
+                        "google-auth>=2.28.0",
+                        "google-auth-oauthlib>=1.2.0",
+                        "requests>=2.31.0",
+                        "websocket-client>=1.7.0"
+                    ]
+                }
+                let pipOutPipe = Pipe()
+                let pipErrPipe = Pipe()
+                pipProc.standardOutput = pipOutPipe
+                pipProc.standardError = pipErrPipe
+                do {
+                    try pipProc.run()
+                    var errData = Data()
+                    let ioGroup = DispatchGroup()
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        _ = pipOutPipe.fileHandleForReading.readDataToEndOfFile()
+                        ioGroup.leave()
+                    }
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        errData = pipErrPipe.fileHandleForReading.readDataToEndOfFile()
+                        ioGroup.leave()
+                    }
+                    ioGroup.wait()
+                    pipProc.waitUntilExit()
+                    let errTxt = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    continuation.resume(returning: (pipProc.terminationStatus == 0, String(errTxt.suffix(240))))
+                } catch {
+                    continuation.resume(returning: (false, error.localizedDescription))
+                }
             }
-            pipProc.standardOutput = Pipe()
-            pipProc.standardError = Pipe()
-            do {
-                try pipProc.run()
-                pipProc.waitUntilExit()
-                return pipProc.terminationStatus == 0
-            } catch {
-                return false
-            }
-        }.value
+        }
 
         if ok, FileManager.default.isExecutableFile(atPath: venvPy) {
             cachedBridgePythonBin = venvPy
@@ -133,10 +161,14 @@ extension StudioViewModel {
             ))
             return venvPy
         } else {
-            statusMessage = L(
-                "自动安装本地连接依赖失败，请检查网络或执行 pip install -r requirements.txt。",
-                "Failed to install local bridge dependencies. Check your network or run pip install -r requirements.txt."
+            let detail = pipErr.isEmpty ? "" : " (\(pipErr))"
+            let failMsg = L(
+                "自动安装本地连接依赖失败，请检查网络或执行 pip install -r requirements.txt\(detail)",
+                "Failed to install local bridge dependencies. Check your network or run pip install -r requirements.txt\(detail)"
             )
+            statusMessage = failMsg
+            authErrorBanner = failMsg
+            liveConsoleLines.append(L("[本地初始化失败] \(failMsg)", "[Local Init Failed] \(failMsg)"))
             return nil
         }
     }
@@ -154,27 +186,65 @@ extension StudioViewModel {
         return trimmed
     }
 
+    nonisolated private static func buildBridgeErrorJSON(_ message: String) -> String {
+        let payload: [String: Any] = ["ok": false, "error": message]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return ""
+    }
+
     func runBridgeCommand(_ args: [String], installIfMissing: Bool = false) async -> String {
         guard let pyBin = await ensureBridgePythonBin(installIfMissing: installIfMissing) else {
             return ""
         }
         let script = self.bridgeScript
+        let childEnv = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: pyBin)
+                proc.environment = childEnv
                 proc.arguments = [script] + args
                 let outPipe = Pipe()
+                let errPipe = Pipe()
                 proc.standardOutput = outPipe
-                proc.standardError = FileHandle.nullDevice
+                proc.standardError = errPipe
                 do {
                     try proc.run()
-                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    var outData = Data()
+                    var errData = Data()
+                    let ioGroup = DispatchGroup()
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        ioGroup.leave()
+                    }
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        ioGroup.leave()
+                    }
+                    ioGroup.wait()
                     proc.waitUntilExit()
-                    let out = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: Self.extractJSONPayload(from: out))
+
+                    let out = String(data: outData, encoding: .utf8) ?? ""
+                    let payload = Self.extractJSONPayload(from: out)
+                    if payload.hasPrefix("{") && payload.hasSuffix("}") {
+                        continuation.resume(returning: payload)
+                        return
+                    }
+                    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !errStr.isEmpty || proc.terminationStatus != 0 {
+                        let rawErr = !errStr.isEmpty ? errStr : out.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let tail = rawErr.isEmpty ? "exit code \(proc.terminationStatus)" : String(rawErr.suffix(300))
+                        continuation.resume(returning: Self.buildBridgeErrorJSON(tail))
+                        return
+                    }
+                    continuation.resume(returning: payload)
                 } catch {
-                    continuation.resume(returning: "")
+                    continuation.resume(returning: Self.buildBridgeErrorJSON(error.localizedDescription))
                 }
             }
         }
@@ -209,22 +279,41 @@ extension StudioViewModel {
     }
 
     func startGoogleOAuthLogin(switchingAccount: Bool = false) async {
+        guard !isBindingAccount else { return }
+        isBindingAccount = true
+        authErrorBanner = ""
+        statusMessage = L(
+            "正在准备本地桥接环境并生成 Google 授权链接...",
+            "Preparing local bridge & generating Google OAuth URL..."
+        )
+        defer { isBindingAccount = false }
+
         let out = await runBridgeCommand(["auth_url"], installIfMissing: true)
-        guard let data = out.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let authURLStr = json["auth_url"] as? String,
+        let data = out.data(using: .utf8)
+        let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        guard let authURLStr = json?["auth_url"] as? String,
               let url = URL(string: authURLStr) else {
-            if !statusMessage.contains("初始化") && !statusMessage.contains("Initializ") && !statusMessage.contains("Python") {
-                statusMessage = L("获取 Google 授权链接失败", "Failed to obtain Google OAuth authorization URL")
+            let errDetail = (json?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if authErrorBanner.isEmpty {
+                let msg = L(
+                    "获取 Google 授权链接失败\(errDetail.isEmpty ? "" : ": \(errDetail)")",
+                    "Failed to obtain Google OAuth URL\(errDetail.isEmpty ? "" : ": \(errDetail)")"
+                )
+                statusMessage = msg
+                authErrorBanner = msg
+                liveConsoleLines.append(msg)
             }
             return
         }
+        authErrorBanner = ""
         oauthCodeText = ""
         showOAuthCodeInput = true
         NSWorkspace.shared.open(url)
-        statusMessage = switchingAccount
+        let okMsg = switchingAccount
             ? L("已在浏览器打开 Google 账号选择页，请选择新账号授权并粘贴授权码（点取消可保留原账号）。", "Opened Google account chooser in browser. Authorize a new account and paste the code (Cancel keeps current account).")
             : L("已在浏览器打开 Google 授权页，请允许访问后粘贴授权码。", "Opened Google authorization page in browser. Grant access and paste the auth code.")
+        statusMessage = okMsg
+        liveConsoleLines.append(okMsg)
     }
 
     func logoutGoogleAccount() async {
@@ -232,6 +321,7 @@ extension StudioViewModel {
         stopKeepaliveDaemon()
         _ = await runBridgeCommand(["auth_logout"], installIfMissing: false)
         cliLoggedIn = false
+        authErrorBanner = ""
         accountEmail = ""
         showOAuthCodeInput = false
         oauthCodeText = ""
@@ -247,14 +337,27 @@ extension StudioViewModel {
 
     func submitGoogleOAuthCode() async {
         let code = oauthCodeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
+        guard !code.isEmpty, !isBindingAccount else { return }
+        isBindingAccount = true
+        authErrorBanner = ""
+        defer { isBindingAccount = false }
+
         let prevEmail = accountEmail
         let wasLoggedIn = cliLoggedIn
         statusMessage = L("正在验证授权码并同步账户余额...", "Verifying authorization code & syncing CU balance...")
         let out = await runBridgeCommand(["auth_code", code], installIfMissing: true)
         guard let data = out.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(BridgeAuthStatusResponse.self, from: data) else {
-            statusMessage = L("授权验证失败，请重试。", "Authorization verification failed. Please try again.")
+            let rawErr = (out.data(using: .utf8)
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["error"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let msg = L(
+                "授权验证失败\(rawErr.isEmpty ? "，请重试。" : ": \(rawErr)")",
+                "Authorization verification failed\(rawErr.isEmpty ? ". Please try again." : ": \(rawErr)")"
+            )
+            statusMessage = msg
+            authErrorBanner = msg
+            liveConsoleLines.append(msg)
             return
         }
         if decoded.logged_in == true {
@@ -264,6 +367,7 @@ extension StudioViewModel {
                 resetStaleRemoteRuntimeState(reason: "")
             }
             cliLoggedIn = true
+            authErrorBanner = ""
             accountEmail = newEmail
             showOAuthCodeInput = false
             oauthCodeText = ""
@@ -279,10 +383,13 @@ extension StudioViewModel {
                 "Google account bound\(emailTag)! Available balance: \(String(format: "%.2f", decoded.paid_balance ?? 0)) CU"
             )
         } else {
-            statusMessage = L(
+            let msg = L(
                 "授权码无效: \(decoded.error ?? "请重新获取")",
                 "Invalid authorization code: \(decoded.error ?? "please generate a new code")"
             )
+            statusMessage = msg
+            authErrorBanner = msg
+            liveConsoleLines.append(msg)
         }
     }
 
@@ -352,7 +459,7 @@ extension StudioViewModel {
         let appPy = self.appPyPath
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.environment = ProcessInfo.processInfo.environment.merging([
+        proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy().merging([
             "EASYCOLAB_ADMIN_PASSWORD": password,
             "EASYCOLAB_IDLE_TIMEOUT_MINUTES": "\(idleMin)"
         ]) { _, new in new }
@@ -474,6 +581,7 @@ extension StudioViewModel {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
+        proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
         proc.arguments = [self.bridgeScript, "keepalive_daemon"]
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -544,6 +652,65 @@ extension StudioViewModel {
         if let count = decoded.active_assignments { activeVMCount = count }
     }
 
+    func mountGoogleDriveHeadless() async {
+        guard cliLoggedIn else {
+            statusMessage = L("请先绑定 Google 账号后再挂载 Google Drive 云盘。", "Please bind your Google account before mounting Google Drive.")
+            return
+        }
+        guard !isMountingDrive else { return }
+        isMountingDrive = true
+        defer { isMountingDrive = false }
+
+        let tip = L(
+            "正在为当前云端实例自动挂载 Google Drive 云盘 (首次授权留意浏览器弹窗)...",
+            "Mounting Google Drive on the active Colab instance (check browser if first-time consent is needed)..."
+        )
+        statusMessage = tip
+        liveConsoleLines.append(tip)
+
+        let out = await runBridgeCommand(["mount_drive"], installIfMissing: true)
+        let data = out.data(using: .utf8)
+        let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let mounted = (json?["mounted"] as? Bool) ?? false
+        let msg = ((json?["message"] as? String) ?? (json?["error"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let logs = json?["logs"] as? [String] {
+            for line in logs {
+                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && clean != msg {
+                    liveConsoleLines.append(clean)
+                }
+            }
+        }
+
+        if mounted {
+            let okMsg = msg.isEmpty
+                ? L("Google Drive 云盘已挂载，正在同步本地已下载模型...", "Google Drive mounted! Syncing local models to Drive...")
+                : msg
+            statusMessage = okMsg
+            liveConsoleLines.append(okMsg)
+
+            let base = normalizedBaseURL
+            if !base.isEmpty, let syncURL = URL(string: "\(base)/minimax_api/sync_drive_models") {
+                if var req = try? adminRequest(syncURL) {
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = Data("{}".utf8)
+                    if let (sData, _) = try? await adminSession.data(for: req),
+                       let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
+                        applyStatusResponse(sDecoded)
+                    }
+                }
+            }
+            await checkColabStatus()
+        } else {
+            let errMsg = msg.isEmpty
+                ? L("Google Drive 挂载未完成，请重试或查看运行日志。", "Google Drive mount did not complete. Please try again.")
+                : msg
+            statusMessage = errMsg
+            liveConsoleLines.append(errMsg)
+        }
+    }
+
     func startBackgroundTelemetryLoop() {
         heartbeatTask?.cancel()
         heartbeatTask = Task {
@@ -555,12 +722,18 @@ extension StudioViewModel {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 tick += 1
                 if isConnected {
-                    // 生成任务进行中由 pollColabJob 附带 telemetry 实时更新图表，仅每 15s 低频同步一次全局状态，避免争抢 Gradio 隧道
-                    if !isGenerating || tick % 6 == 0 {
+                    // 生成/加载/下载任务进行中由专属任务轮询附带状态刷新，后台遥测降频至每 15s 同步一次，避免争抢 Gradio 隧道
+                    let hasDedicatedTaskPoller = isGenerating || isLoadingModel || isDownloadingWeights
+                    if !hasDedicatedTaskPoller || tick % 6 == 0 {
                         await checkColabStatus(silent: true)
                     }
                     if cliLoggedIn && !isWakingColab {
-                        await ensureKeepaliveDaemonRunning()
+                        let idleExpired = (idleTimeoutMinutes > 0 && idleRemainingSeconds == 0) || isAutoReleasingIdleRuntime
+                        if idleExpired {
+                            stopKeepaliveDaemon()
+                        } else {
+                            await ensureKeepaliveDaemonRunning()
+                        }
                     }
                 } else {
                     if keepaliveDaemonProcess != nil {
@@ -574,8 +747,11 @@ extension StudioViewModel {
                 // 未连接云端实例时每 ~40s 低频刷新一次官方 CU 余额与活跃分配数；已连接时由常驻 keepalive_daemon 实时回传
                 if tick % 16 == 0 && cliLoggedIn && !isWakingColab && !isConnected {
                     await refreshOfficialColabAccountUsage()
-                } else if tick % 24 == 0 && cliLoggedIn && !isWakingColab && isConnected && keepaliveDaemonProcess?.isRunning != true {
-                    await keepaliveColabRuntime()
+                } else if tick % 24 == 0 && cliLoggedIn && !isWakingColab && isConnected && !isAutoReleasingIdleRuntime && keepaliveDaemonProcess?.isRunning != true {
+                    let idleExpired = idleTimeoutMinutes > 0 && idleRemainingSeconds == 0
+                    if !idleExpired {
+                        await keepaliveColabRuntime()
+                    }
                 }
             }
         }
@@ -625,6 +801,7 @@ extension StudioViewModel {
         let ext = url.pathExtension.lowercased()
         if ext == "mp4" {
             currentPreviewImage = nil
+            player?.pause()
             player = AVPlayer(url: url)
             player?.play()
         } else {
@@ -699,8 +876,16 @@ extension StudioViewModel {
         isDownloadingWeights = decoded.is_downloading ?? false
         isLoadingModel = decoded.is_loading_vram ?? false
         syncMacOSRuntimeActivityAssertion()
-        if cliLoggedIn && !isWakingColab && keepaliveDaemonProcess?.isRunning != true {
-            Task { await ensureKeepaliveDaemonRunning() }
+        let remoteIdleTriggered = decoded.idle_auto_release_triggered ?? false
+        let effectiveIdleTimeout = decoded.idle_timeout_minutes ?? idleTimeoutMinutes
+        let effectiveIdleRemaining = decoded.idle_remaining_seconds ?? idleRemainingSeconds
+        let idleExpiredNow = effectiveIdleTimeout > 0 && (remoteIdleTriggered || effectiveIdleRemaining == 0)
+        if cliLoggedIn && !isWakingColab {
+            if idleExpiredNow || isAutoReleasingIdleRuntime {
+                stopKeepaliveDaemon()
+            } else if keepaliveDaemonProcess?.isRunning != true {
+                Task { await ensureKeepaliveDaemonRunning() }
+            }
         }
         if let p = decoded.task_progress { modelTaskProgress = p }
 
@@ -756,11 +941,113 @@ extension StudioViewModel {
                 comfyPresetPacks = packs
             }
         }
+
+        // 双保险自动释放：无头子进程模式下云端 runtime.unassign() 可能失效，客户端检测到闲置超时归零后立即停保活并调 stop_all 真正销毁实例
+        let hasActiveWork = isGenerating || isLoadingModel || isDownloadingWeights || comfyStarting || comfyDownloadingWeight || comfySyncingDrive || !comfyInstallingPackId.isEmpty || comfyQueueRunning > 0 || comfyQueuePending > 0
+        if idleExpiredNow && !hasActiveWork && !isWakingColab && !isAutoReleasingIdleRuntime {
+            isAutoReleasingIdleRuntime = true
+            stopKeepaliveDaemon()
+            statusMessage = L(
+                "已连续闲置 \(effectiveIdleTimeout) 分钟，正在自动释放云端实例并停止计费...",
+                "Idle for \(effectiveIdleTimeout) min. Auto-releasing cloud runtime to stop billing..."
+            )
+            Task { await disconnectRemoteColab() }
+        }
+    }
+
+    func stopComfyLocalProxy() {
+        if let proc = activeComfyProxyProcess, proc.isRunning {
+            proc.terminate()
+        }
+        activeComfyProxyProcess = nil
+        activeComfyProxyPort = 0
+        activeComfyProxyTarget = ""
+        activeComfyProxyPassword = ""
     }
 
     func openComfyUIInBrowser() {
-        guard let url = URL(string: comfyPublicURL), !comfyPublicURL.isEmpty else { return }
-        NSWorkspace.shared.open(url)
+        let targetRaw = comfyPublicURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fallbackURL = URL(string: targetRaw), !targetRaw.isEmpty else { return }
+        let password = adminPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proxyScript = comfyLocalProxyScript
+        guard !password.isEmpty, FileManager.default.fileExists(atPath: proxyScript) else {
+            NSWorkspace.shared.open(fallbackURL)
+            return
+        }
+
+        if let proc = activeComfyProxyProcess,
+           proc.isRunning,
+           activeComfyProxyPort > 0,
+           activeComfyProxyTarget == targetRaw,
+           activeComfyProxyPassword == password,
+           let localURL = URL(string: "http://127.0.0.1:\(activeComfyProxyPort)") {
+            NSWorkspace.shared.open(localURL)
+            return
+        }
+
+        stopComfyLocalProxy()
+        Task { @MainActor in
+            guard let pyBin = await ensureBridgePythonBin(installIfMissing: false) else {
+                NSWorkspace.shared.open(fallbackURL)
+                return
+            }
+
+            let launchResult: (Process, Int)? = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: pyBin)
+                    proc.environment = LocalRuntimePaths.subprocessEnvironmentWithSystemProxy()
+                    proc.arguments = [proxyScript, "--target", targetRaw, "--port", "0", "--password-stdin"]
+                    let inPipe = Pipe()
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    proc.standardInput = inPipe
+                    proc.standardOutput = outPipe
+                    proc.standardError = errPipe
+
+                    do {
+                        try proc.run()
+                        if let pwData = (password + "\n").data(using: .utf8) {
+                            inPipe.fileHandleForWriting.write(pwData)
+                            try? inPipe.fileHandleForWriting.close()
+                        }
+                        var buf = Data()
+                        let deadline = Date().addingTimeInterval(5.0)
+                        var boundPort = 0
+                        while Date() < deadline {
+                            let chunk = outPipe.fileHandleForReading.availableData
+                            if chunk.isEmpty { break }
+                            buf.append(chunk)
+                            if let txt = String(data: buf, encoding: .utf8),
+                               let line = txt.split(separator: "\n").first(where: { $0.hasPrefix("PROXY_READY:") }),
+                               let p = Int(line.dropFirst("PROXY_READY:".count).trimmingCharacters(in: .whitespacesAndNewlines)),
+                               p > 0 {
+                                boundPort = p
+                                break
+                            }
+                        }
+                        if boundPort > 0 && proc.isRunning {
+                            continuation.resume(returning: (proc, boundPort))
+                        } else {
+                            if proc.isRunning { proc.terminate() }
+                            continuation.resume(returning: nil)
+                        }
+                    } catch {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+
+            if let (proc, port) = launchResult, let localURL = URL(string: "http://127.0.0.1:\(port)") {
+                self.activeComfyProxyProcess = proc
+                self.activeComfyProxyPort = port
+                self.activeComfyProxyTarget = targetRaw
+                self.activeComfyProxyPassword = password
+                NSWorkspace.shared.open(localURL)
+            } else {
+                NSWorkspace.shared.open(fallbackURL)
+            }
+        }
     }
 
     // MARK: - 自定义 HuggingFace 模型仓库注册与管理
@@ -1600,6 +1887,7 @@ extension StudioViewModel {
                 currentPreviewImage = img
             } else {
                 currentPreviewImage = nil
+                player?.pause()
                 player = AVPlayer(url: dstURL)
                 player?.play()
             }

@@ -808,3 +808,80 @@ struct TitlebarConfigurator: NSViewRepresentable {
     }
 }
 
+// MARK: - 防 AttributeGraph 重入崩溃的安全 AVPlayerView 封装
+
+struct SafeAVPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    final class Coordinator {
+        weak var playerView: AVPlayerView?
+        var desiredPlayer: AVPlayer?
+        var isDismantled: Bool = false
+    }
+
+    final class PlayerContainerView: NSView {
+        var playerView: AVPlayerView?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> PlayerContainerView {
+        let container = PlayerContainerView()
+        container.wantsLayer = true
+
+        let pv = AVPlayerView()
+        pv.translatesAutoresizingMaskIntoConstraints = false
+        pv.controlsStyle = .inline
+        pv.videoGravity = .resizeAspect
+        container.addSubview(pv)
+        NSLayoutConstraint.activate([
+            pv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            pv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            pv.topAnchor.constraint(equalTo: container.topAnchor),
+            pv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        container.playerView = pv
+        let coordinator = context.coordinator
+        coordinator.playerView = pv
+        coordinator.desiredPlayer = player
+        DispatchQueue.main.async {
+            guard !coordinator.isDismantled, let view = coordinator.playerView else { return }
+            if view.player !== coordinator.desiredPlayer {
+                view.player = coordinator.desiredPlayer
+            }
+        }
+        return container
+    }
+
+    func updateNSView(_ nsView: PlayerContainerView, context: Context) {
+        let coordinator = context.coordinator
+        guard !coordinator.isDismantled, coordinator.desiredPlayer !== player else { return }
+        coordinator.desiredPlayer = player
+        DispatchQueue.main.async {
+            guard !coordinator.isDismantled, let view = coordinator.playerView else { return }
+            if view.player !== coordinator.desiredPlayer {
+                view.player = coordinator.desiredPlayer
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: PlayerContainerView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.desiredPlayer = nil
+        let pv = nsView.playerView
+        nsView.playerView = nil
+        coordinator.playerView = nil
+        DispatchQueue.main.async {
+            guard let pv else { return }
+            // 先从父视图移除使 pv.window 置为 nil，再置空 player，
+            // 彻底阻断 -[AVDesktopButton setEnabled:NO] -> nextValidKeyView -> NSHostingView 重入 AttributeGraph。
+            pv.removeFromSuperview()
+            pv.player = nil
+        }
+    }
+}
+
+

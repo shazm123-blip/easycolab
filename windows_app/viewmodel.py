@@ -145,6 +145,7 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         self.active_vm_count: int = 0
         self.show_oauth_code_input: bool = False
         self.is_waking_colab: bool = False
+        self.is_mounting_drive: bool = False
         self.is_releasing_colab: bool = False
         self._auth_busy: bool = False
 
@@ -470,6 +471,10 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         if sync_remote and self.is_connected:
             self.sync_context_length_to_colab()
 
+    def set_hf_token(self, token: str) -> None:
+        self.hf_token = (token or "").strip()
+        self._save_setting("hfToken", self.hf_token)
+
     # ─── Computed Properties ─────────────────────────────────────────────────
 
     @property
@@ -646,23 +651,24 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         tick = self._tick_counter
 
         if self.is_connected:
-            if not self.is_generating:
-                self.check_colab_status(silent=True)
-            elif tick % 6 == 0:
+            heavy_busy = self.is_generating or self.is_loading_model or self.is_downloading_weights
+            if not heavy_busy or (tick % 6 == 0):
                 self.check_colab_status(silent=True)
         elif self.normalized_base_url and (tick % 4 == 0):
             self.check_colab_status(silent=True)
 
         # Smart Keepalive & Official CU Ledger Sync
         if tick % 20 == 0 and self.cli_logged_in and not self.is_waking_colab:
-            should_keepalive = self.is_connected and (
+            should_keepalive = self.is_connected and not self.is_releasing_colab and (
                 self.is_generating
                 or self.is_downloading_weights
                 or self.is_loading_model
-                or self.comfy_running
                 or self.comfy_starting
                 or self.comfy_downloading_weight
+                or self.comfy_syncing_drive
+                or bool(self.comfy_installing_pack_id)
                 or self.comfy_queue_running > 0
+                or self.comfy_queue_pending > 0
                 or self.idle_timeout_minutes <= 0
                 or self.idle_remaining_seconds > 75
             )
@@ -898,6 +904,30 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         self.state_changed.emit()
         self.telemetry_changed.emit()
 
+        # 双保险自动释放：无头子进程模式下云端 runtime.unassign() 可能失效，客户端检测到闲置归零后主动调 stop_all 销毁实例
+        eff_idle_timeout = int(d.get("idle_timeout_minutes") if d.get("idle_timeout_minutes") is not None else self.idle_timeout_minutes)
+        remote_triggered = bool(d.get("idle_auto_release_triggered"))
+        idle_expired = eff_idle_timeout > 0 and (remote_triggered or self.idle_remaining_seconds == 0)
+        has_active_work = (
+            self.is_generating
+            or self.is_loading_model
+            or self.is_downloading_weights
+            or self.comfy_starting
+            or self.comfy_downloading_weight
+            or self.comfy_syncing_drive
+            or bool(self.comfy_installing_pack_id)
+            or self.comfy_queue_running > 0
+            or self.comfy_queue_pending > 0
+        )
+        if idle_expired and not has_active_work and not self.is_waking_colab and not self.is_releasing_colab:
+            self.append_console_line(
+                tr(
+                    f"已连续闲置 {eff_idle_timeout} 分钟，正在自动释放云端实例并停止计费...",
+                    f"Idle for {eff_idle_timeout} min. Auto-releasing cloud runtime to stop billing...",
+                )
+            )
+            self.disconnect_remote_colab()
+
     def check_colab_status(self, silent: bool = False) -> None:
         base = self.normalized_base_url
         if not base:
@@ -913,7 +943,8 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
             return
         self._status_check_inflight = True
         target_model = self.selected_model_id
-        timeout_s = 28 if self.is_generating else (20 if silent else 22)
+        heavy_busy = self.is_generating or self.is_loading_model or self.is_downloading_weights
+        timeout_s = 28 if heavy_busy else (20 if silent else 22)
 
         def worker() -> None:
             try:
@@ -928,8 +959,9 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
                 elif r.status_code == 404:
 
                     def on_404() -> None:
-                        self._consecutive_status_failures += 1 if self.is_generating else 2
-                        if not silent or self._consecutive_status_failures >= 6:
+                        self._consecutive_status_failures += 1 if heavy_busy else 2
+                        limit404 = 8 if heavy_busy else 6
+                        if not silent or self._consecutive_status_failures >= limit404:
                             self.reset_stale_remote_runtime_state(
                                 tr(
                                     "云端隧道地址已失效或实例已释放，请重新唤醒部署。",
@@ -943,7 +975,7 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
 
                     def on_http_err() -> None:
                         self._consecutive_status_failures += 1
-                        limit = 8 if self.is_generating else 5
+                        limit = 10 if heavy_busy else 5
                         if not silent or self._consecutive_status_failures >= limit:
                             self.reset_stale_remote_runtime_state(
                                 tr(f"连接云端服务异常 (HTTP {code})。", f"Cloud server error (HTTP {code}).")
@@ -955,7 +987,7 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
 
                 def on_net_err() -> None:
                     self._consecutive_status_failures += 1
-                    limit = 8 if self.is_generating else 5
+                    limit = 10 if heavy_busy else 5
                     if not silent or self._consecutive_status_failures >= limit:
                         self.reset_stale_remote_runtime_state(
                             tr(f"无法连接云端隧道：{err_str[:120]}", f"Cannot reach cloud tunnel: {err_str[:120]}")
@@ -1016,37 +1048,61 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
             return
 
         target_model = self.selected_model_id
+        spec = self.active_model_spec
         self.is_downloading_weights = True
         self.model_task_progress = 0.01
         self.status_message = tr(
-            f"正在云端启动 8 线程极速下载 {self.active_model_spec.name} 权重...",
-            f"Starting 8-thread cloud download for {self.active_model_spec.name} weights...",
+            f"正在云端启动 8 线程极速下载 {spec.name} 权重...",
+            f"Starting 8-thread cloud download for {spec.name} weights...",
         )
         self.state_changed.emit()
+
+        dl_payload = {
+            "model_id": target_model,
+            "hf_token": self.hf_token.strip(),
+            "repo_id": spec.repo_id if spec.is_custom else "",
+            "include_pattern": spec.include_pattern if spec.is_custom else "",
+            "custom_name": spec.name_zh if spec.is_custom else "",
+        }
 
         def worker() -> None:
             try:
                 r = self._admin_request("POST",
                     f"{base}/minimax_api/download_model",
-                    json={"model_id": target_model, "hf_token": self.hf_token.strip()},
+                    json=dl_payload,
                     timeout=60,
                 )
                 if r.status_code == 200:
                     data = r.json()
                     self._dispatch_ui(lambda: self._apply_status_response(data, update_status_msg=True))
-                while True:
+                err_streak = 0
+                while self.is_connected:
                     time.sleep(1.5)
-                    sr = self._admin_request("GET",
-                        f"{base}/minimax_api/status",
-                        params={"model_id": target_model},
-                        timeout=25,
-                    )
-                    if sr.status_code != 200:
+                    if not self.is_connected:
                         break
-                    sdata = sr.json()
-                    self._dispatch_ui(lambda sd=sdata: self._apply_status_response(sd, update_status_msg=True))
-                    if not sdata.get("is_downloading", False):
-                        break
+                    try:
+                        sr = self._admin_request(
+                            "GET",
+                            f"{base}/minimax_api/status",
+                            params={"model_id": target_model},
+                            timeout=28,
+                        )
+                        if sr.status_code != 200:
+                            err_streak += 1
+                            if err_streak >= 8:
+                                break
+                            time.sleep(1.0)
+                            continue
+                        err_streak = 0
+                        sdata = sr.json()
+                        self._dispatch_ui(lambda sd=sdata: self._apply_status_response(sd, update_status_msg=True))
+                        if not sdata.get("is_downloading", False):
+                            break
+                    except Exception:
+                        err_streak += 1
+                        if err_streak >= 8:
+                            raise
+                        time.sleep(1.0)
             except Exception as exc:
                 msg = tr(f"下载权重请求异常：{exc}", f"Weight download request error: {exc}")
                 self._dispatch_ui(lambda: self._set_status_and_log(msg))
@@ -1075,11 +1131,12 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
             return
 
         target_model = self.selected_model_id
+        spec = self.active_model_spec
         self.is_loading_model = True
         self.model_task_progress = 0.05
         self.status_message = tr(
-            f"正在将 {self.active_model_spec.name} 装载至云端 GPU 显存...",
-            f"Loading {self.active_model_spec.name} into cloud GPU VRAM...",
+            f"正在将 {spec.name} 装载至云端 GPU 显存...",
+            f"Loading {spec.name} into cloud GPU VRAM...",
         )
         self.state_changed.emit()
 
@@ -1089,6 +1146,9 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
             "offload_mode": self.selected_offload,
             "context_length": self.context_length_tokens,
             "hf_token": self.hf_token.strip(),
+            "repo_id": spec.repo_id if spec.is_custom else "",
+            "include_pattern": spec.include_pattern if spec.is_custom else "",
+            "custom_name": spec.name_zh if spec.is_custom else "",
         }
 
         def worker() -> None:
@@ -1097,19 +1157,34 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
                 if r.status_code == 200:
                     data = r.json()
                     self._dispatch_ui(lambda: self._apply_status_response(data, update_status_msg=True))
-                while True:
+                err_streak = 0
+                while self.is_connected:
                     time.sleep(1.5)
-                    sr = self._admin_request("GET",
-                        f"{base}/minimax_api/status",
-                        params={"model_id": target_model},
-                        timeout=25,
-                    )
-                    if sr.status_code != 200:
+                    if not self.is_connected:
                         break
-                    sdata = sr.json()
-                    self._dispatch_ui(lambda sd=sdata: self._apply_status_response(sd, update_status_msg=True))
-                    if not sdata.get("is_loading_vram", False):
-                        break
+                    try:
+                        sr = self._admin_request(
+                            "GET",
+                            f"{base}/minimax_api/status",
+                            params={"model_id": target_model},
+                            timeout=28,
+                        )
+                        if sr.status_code != 200:
+                            err_streak += 1
+                            if err_streak >= 8:
+                                break
+                            time.sleep(1.0)
+                            continue
+                        err_streak = 0
+                        sdata = sr.json()
+                        self._dispatch_ui(lambda sd=sdata: self._apply_status_response(sd, update_status_msg=True))
+                        if not sdata.get("is_loading_vram", False):
+                            break
+                    except Exception:
+                        err_streak += 1
+                        if err_streak >= 8:
+                            raise
+                        time.sleep(1.0)
             except Exception as exc:
                 msg = tr(f"装载显存请求异常：{exc}", f"Load to VRAM request error: {exc}")
                 self._dispatch_ui(lambda: self._set_status_and_log(msg))

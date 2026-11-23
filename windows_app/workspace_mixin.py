@@ -65,6 +65,7 @@ from windows_app.models import (
     is_en,
     open_path_in_os,
     snap_video_frames,
+    strip_emoji,
     tr,
 )
 from windows_app.onboarding_dialog import ColabGuideDialog

@@ -1109,19 +1109,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!silent) {
             statusMessage = L("正在连接并同步云端 GPU 状态...", "Connecting & syncing cloud GPU status...")
         }
+        val isHeavyTaskActive = isGenerating || isLoadingModel || isDownloadingWeights
         try {
             val (code, bodyStr) = withContext(Dispatchers.IO) {
+                val client = if (isHeavyTaskActive) {
+                    apiClient.newBuilder()
+                        .callTimeout(28, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(28, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                } else {
+                    apiClient
+                }
                 val req = Request.Builder()
                     .url("$base/minimax_api/status?model_id=$selectedModelId")
                     .get()
                     .build()
-                apiClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     resp.code to resp.body?.string().orEmpty()
                 }
             }
             if (code != 200) {
                 consecutiveStatusFailures += 1
-                if (!silent || consecutiveStatusFailures >= 6) {
+                val limit = if (isHeavyTaskActive) 10 else 6
+                if (!silent || consecutiveStatusFailures >= limit) {
                     resetStaleRemoteRuntimeState(L("云端连接不可用 (HTTP $code)，实例可能已休眠或释放。", "Cloud runtime unreachable (HTTP $code)."))
                 }
                 return
@@ -1139,9 +1149,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         } catch (e: Exception) {
             consecutiveStatusFailures += 1
+            val limit = if (isHeavyTaskActive) 10 else 6
             if (!silent) {
                 resetStaleRemoteRuntimeState(L("连接失败: ${e.message}", "Connection failed: ${e.message}"))
-            } else if (consecutiveStatusFailures >= 6 && isConnected) {
+            } else if (consecutiveStatusFailures >= limit && isConnected) {
                 resetStaleRemoteRuntimeState(L("与云端连接中断，可点「连接」重试。", "Lost connection to cloud server."))
             }
         }
@@ -1162,7 +1173,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 delay(3000)
                 tick += 1
                 if (isConnected) {
-                    if (!isGenerating || tick % 5 == 0) {
+                    val isHeavyTask = isGenerating || isLoadingModel || isDownloadingWeights
+                    if (!isHeavyTask || tick % 5 == 0) {
                         checkColabStatus(silent = true)
                     }
                 } else if (normalizedBaseURL.isNotEmpty() && tick % 4 == 0) {
@@ -1171,8 +1183,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
                 if (tick % 16 == 0 && cliLoggedIn && !isWakingColab) {
                     val shouldKeepalive = isConnected && (
-                        isGenerating || isDownloadingWeights || isLoadingModel || comfyRunning || comfyStarting ||
-                            comfyQueueRunning > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
+                        isGenerating || isDownloadingWeights || isLoadingModel || comfyStarting ||
+                            comfyQueueRunning > 0 || comfyQueuePending > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
                         )
                     if (shouldKeepalive) {
                         val st = bridge.keepalive()
@@ -1203,8 +1215,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     .put("include_pattern", if (curSpec.isCustom) curSpec.includePattern else "")
                     .put("custom_name", if (curSpec.isCustom) curSpec.nameZh else "")
                 postJsonForStatus("$base/minimax_api/download_model", payload)?.let(::applyStatusJson)
-                while (isDownloadingWeights && isActive) {
+                while (isDownloadingWeights && isConnected && isActive) {
                     delay(1500)
+                    if (!isConnected) break
                     val sJson = withContext(Dispatchers.IO) {
                         val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->
@@ -1255,8 +1268,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     .put("include_pattern", if (curSpec.isCustom) curSpec.includePattern else "")
                     .put("custom_name", if (curSpec.isCustom) curSpec.nameZh else "")
                 postJsonForStatus("$base/minimax_api/load_model", payload)?.let(::applyStatusJson)
-                while (isLoadingModel && isActive) {
+                while (isLoadingModel && isConnected && isActive) {
                     delay(1500)
+                    if (!isConnected) break
                     val sJson = withContext(Dispatchers.IO) {
                         val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->

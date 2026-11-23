@@ -18,11 +18,15 @@ import sys
 import json
 import time
 import uuid
+import base64
 import signal
 import argparse
 import tempfile
 import threading
 import contextlib
+import subprocess
+import webbrowser
+import http.server
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -31,7 +35,7 @@ from importlib import resources
 import requests
 import websocket
 from websocket import ABNF
-from google.auth.transport.requests import Request
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
@@ -50,18 +54,43 @@ def _ensure_utf8_stdio():
 _ensure_utf8_stdio()
 
 
+def _inject_system_proxies_into_environ():
+    """
+    从系统配置 (urllib.request.getproxies) 读取代理并注入 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，
+    确保独立调用 colab_bridge.py 时 websocket-client 也能走系统代理访问 Colab Runtime Proxy，
+    同时确保本机回环地址 (127.0.0.1, localhost) 不走代理。
+    """
+    try:
+        proxies = urllib.request.getproxies()
+        if not (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")):
+            https_proxy = proxies.get("https") or proxies.get("http")
+            if https_proxy:
+                os.environ["HTTPS_PROXY"] = https_proxy
+                os.environ["https_proxy"] = https_proxy
+        if not (os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")):
+            http_proxy = proxies.get("http")
+            if http_proxy:
+                os.environ["HTTP_PROXY"] = http_proxy
+                os.environ["http_proxy"] = http_proxy
+
+        for env_key in ("NO_PROXY", "no_proxy"):
+            existing = [p.strip() for p in os.environ.get(env_key, "").split(",") if p.strip()]
+            for host in ("127.0.0.1", "localhost"):
+                if host not in existing:
+                    existing.append(host)
+            os.environ[env_key] = ",".join(existing)
+    except Exception:
+        pass
+
+
 def _sync_macos_system_proxies_to_env():
     """
     macOS / Linux 原生 GUI 应用启动子进程时默认可能不包含终端的 HTTP_PROXY / HTTPS_PROXY 环境变量，
     而 websocket-client (Jupyter 内核 WebSocket 通道) 仅从 os.environ 读取代理配置。
     此处自动读取 macOS / Windows / Linux 系统级代理 (scutil --proxy / Internet Settings / gsettings / urllib.request.getproxies) 并注入环境变量。
     """
+    _inject_system_proxies_into_environ()
     try:
-        proxies = urllib.request.getproxies()
-        for k in ("http", "https"):
-            if k in proxies and proxies[k]:
-                os.environ.setdefault(f"{k}_proxy", proxies[k])
-                os.environ.setdefault(f"{k.upper()}_PROXY", proxies[k])
         if sys.platform.startswith("linux") and not (os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")):
             import subprocess
             mode = subprocess.run(
@@ -75,7 +104,7 @@ def _sync_macos_system_proxies_to_env():
                         capture_output=True, text=True, timeout=2
                     ).stdout.strip().strip("'")
                     port_raw = subprocess.run(
-                        ["gsettings", "get", f"org.gnome.system.proxy.{k}", "port"],
+                        ["gsettings", f"get", f"org.gnome.system.proxy.{k}", "port"],
                         capture_output=True, text=True, timeout=2
                     ).stdout.strip()
                     port = port_raw.split()[-1].strip("'") if port_raw else ""
@@ -90,7 +119,9 @@ def _sync_macos_system_proxies_to_env():
 _sync_macos_system_proxies_to_env()
 os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "75")
 
-from colab_cli.auth import PUBLIC_SCOPES, TOKEN_CONFIG_PATH, REMOTE_REDIRECT_URI
+import colab_cli.auth as _colab_auth
+import colab_cli.common as _colab_common
+from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
 from colab_cli.common import state
 from colab_cli.client import (
     Accelerator,
@@ -106,6 +137,12 @@ from colab_cli.state import SessionState
 from colab_cli.runtime import ColabRuntime
 from colab_cli.contents import ContentsClient
 
+TOKEN_CONFIG_PATH = getattr(
+    _colab_auth,
+    "TOKEN_CONFIG_PATH",
+    getattr(_colab_auth, "LEGACY_TOKEN_PATH", os.path.expanduser("~/.config/colab-cli/token.json")),
+)
+
 
 def _load_client_config() -> dict:
     cfg_path = os.path.expanduser("~/.colab-cli-oauth-config.json")
@@ -116,25 +153,78 @@ def _load_client_config() -> dict:
     return json.loads(res.read_text(encoding="utf-8"))
 
 
-def _has_valid_token() -> bool:
-    if not os.path.exists(TOKEN_CONFIG_PATH):
-        return False
+def _save_token_file(creds: Credentials, token_path: str = TOKEN_CONFIG_PATH) -> None:
+    """持久化 OAuth 凭据至本地私有配置文件，避免 colab-cli 0.8+ 迁移删除 token.json 导致状态丢失。"""
+    os.makedirs(os.path.dirname(token_path), mode=0o700, exist_ok=True)
+    with open(token_path, "w", encoding="utf-8") as f:
+        f.write(creds.to_json())
+    with contextlib.suppress(OSError):
+        os.chmod(token_path, 0o600)
+
+
+def _delete_keyring_token() -> None:
+    """尽最大努力清理 google-colab-cli 0.8+ 系统密钥环中的残留 OAuth 令牌，避免退出或换号后串号。"""
     try:
-        creds = Credentials.from_authorized_user_file(TOKEN_CONFIG_PATH, PUBLIC_SCOPES)
-        if creds and creds.valid:
-            return True
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(TOKEN_CONFIG_PATH, "w", encoding="utf-8") as f:
-                f.write(creds.to_json())
-            return True
+        import keyring
+
+        svc = getattr(_colab_auth, "KEYRING_SERVICE_NAME", "google-colab-cli")
+        usr = getattr(_colab_auth, "KEYRING_USERNAME", "oauth_token")
+        runner = getattr(_colab_auth, "_run_with_timeout", None)
+        if callable(runner):
+            runner(keyring.delete_password, svc, usr, timeout=3.0)
+        else:
+            keyring.delete_password(svc, usr)
     except Exception:
-        return False
-    return False
+        pass
+
+
+def _load_saved_credentials(token_path: str = TOKEN_CONFIG_PATH) -> Credentials | None:
+    """统一读取并自动续期 OAuth 凭据，兼容 colab-cli 0.7.x 文件与 0.8.x Keyring 存储。"""
+    try:
+        creds = None
+        if os.path.exists(token_path):
+            creds = Credentials.from_authorized_user_file(token_path, PUBLIC_SCOPES)
+        elif token_path == TOKEN_CONFIG_PATH and hasattr(_colab_auth, "_get_token_from_keyring"):
+            try:
+                raw_tok = _colab_auth._get_token_from_keyring()
+                if raw_tok:
+                    creds = Credentials.from_authorized_user_info(json.loads(raw_tok), PUBLIC_SCOPES)
+                    _save_token_file(creds, token_path)
+            except Exception:
+                creds = None
+
+        if not creds:
+            return None
+        if creds.valid:
+            return creds
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            _save_token_file(creds, token_path)
+            return creds
+    except Exception:
+        return None
+    return None
+
+
+def _headless_get_authorized_session(*_args, **_kwargs) -> AuthorizedSession:
+    """无头桥接专用鉴权入口：阻止 colab-cli 0.8+ 在后台触发交互式 input() 或删除 token.json。"""
+    creds = _load_saved_credentials(TOKEN_CONFIG_PATH)
+    if not creds:
+        raise RuntimeError("尚未绑定或 Google 授权已过期，请重新点击绑定登录")
+    return AuthorizedSession(creds)
+
+
+_colab_auth.get_credentials = _headless_get_authorized_session
+_colab_common.get_credentials = _headless_get_authorized_session
+
+
+def _has_valid_token() -> bool:
+    return _load_saved_credentials(TOKEN_CONFIG_PATH) is not None
 
 
 PKCE_VERIFIER_PATH = os.path.expanduser("~/.config/colab-cli/pkce_verifier.txt")
 ACCOUNT_PROFILE_CACHE_PATH = os.path.expanduser("~/.config/colab-cli/account_profile.json")
+RCLONE_DRIVE_CONF_PATH = os.path.expanduser("~/.config/colab-cli/rclone_drive.conf")
 
 
 def _clear_local_session_store():
@@ -152,14 +242,10 @@ def _clear_local_session_store():
 
 def _get_account_email() -> str:
     """获取当前绑定 Google 账号邮箱（按 refresh_token 指纹本地缓存，避免重复请求）"""
-    if not os.path.exists(TOKEN_CONFIG_PATH):
+    creds = _load_saved_credentials(TOKEN_CONFIG_PATH)
+    if not creds:
         return ""
     try:
-        creds = Credentials.from_authorized_user_file(TOKEN_CONFIG_PATH, PUBLIC_SCOPES)
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(TOKEN_CONFIG_PATH, "w", encoding="utf-8") as f:
-                f.write(creds.to_json())
         tok_fp = (creds.refresh_token or creds.token or "")[-20:]
         if tok_fp and os.path.exists(ACCOUNT_PROFILE_CACHE_PATH):
             try:
@@ -169,7 +255,7 @@ def _get_account_email() -> str:
                     return str(cached["email"])
             except Exception:
                 pass
-        if creds and creds.token:
+        if creds.token:
             r = requests.get(
                 "https://www.googleapis.com/oauth2/v2/userinfo",
                 headers={"Authorization": f"Bearer {creds.token}"},
@@ -202,6 +288,14 @@ def cmd_auth_url():
 
 def cmd_auth_code(code: str):
     try:
+        prev_email = ""
+        if os.path.exists(ACCOUNT_PROFILE_CACHE_PATH):
+            try:
+                with open(ACCOUNT_PROFILE_CACHE_PATH, "r", encoding="utf-8") as cf:
+                    prev_email = str(json.load(cf).get("email") or "").strip().lower()
+            except Exception:
+                prev_email = ""
+
         client_config = _load_client_config()
         flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
         flow.redirect_uri = REMOTE_REDIRECT_URI
@@ -211,15 +305,19 @@ def cmd_auth_code(code: str):
         flow.fetch_token(code=code.strip())
         creds = flow.credentials
         _clear_local_session_store()
+        _delete_keyring_token()
         for p in (ACCOUNT_PROFILE_CACHE_PATH, PKCE_VERIFIER_PATH):
             if os.path.exists(p):
                 try:
                     os.remove(p)
                 except Exception:
                     pass
-        os.makedirs(os.path.dirname(TOKEN_CONFIG_PATH), exist_ok=True)
-        with open(TOKEN_CONFIG_PATH, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
+        _save_token_file(creds)
+        new_email = _get_account_email().strip().lower()
+        # 仅当切换到了不同 Google 账号时清理旧的云盘凭据；同账号重新授权保留已有 rclone_drive.conf
+        if prev_email and new_email and prev_email != new_email and os.path.exists(RCLONE_DRIVE_CONF_PATH):
+            with contextlib.suppress(Exception):
+                os.remove(RCLONE_DRIVE_CONF_PATH)
         return cmd_auth_status()
     except Exception as e:
         print(json.dumps({"ok": False, "logged_in": False, "error": str(e)}))
@@ -227,7 +325,8 @@ def cmd_auth_code(code: str):
 
 def cmd_auth_logout():
     _clear_local_session_store()
-    for p in (TOKEN_CONFIG_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH):
+    _delete_keyring_token()
+    for p in (TOKEN_CONFIG_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH, RCLONE_DRIVE_CONF_PATH):
         if os.path.exists(p):
             try:
                 os.remove(p)
@@ -315,7 +414,11 @@ def _build_rclone_drive_conf(token_path: str = TOKEN_CONFIG_PATH) -> str:
     生成的成片由客户端自动拉取保存至本地电脑。
     """
     if not os.path.exists(token_path):
-        return ""
+        if token_path == TOKEN_CONFIG_PATH:
+            if not _load_saved_credentials(token_path) or not os.path.exists(token_path):
+                return ""
+        else:
+            return ""
     try:
         with open(token_path, "r", encoding="utf-8") as rf:
             pre_raw = json.load(rf)
@@ -359,6 +462,22 @@ def _build_rclone_drive_conf(token_path: str = TOKEN_CONFIG_PATH) -> str:
         return "\n".join(lines)
     except Exception:
         return ""
+
+
+def _load_or_build_rclone_drive_conf() -> str:
+    """
+    优先读取本地已持久化保存的 Google Drive rclone OAuth 配置 (~/.config/colab-cli/rclone_drive.conf)，
+    若不存在则回退尝试从自有 OAuth client_id 构造配置。
+    """
+    if os.path.exists(RCLONE_DRIVE_CONF_PATH):
+        try:
+            with open(RCLONE_DRIVE_CONF_PATH, "r", encoding="utf-8", errors="ignore") as rf:
+                txt = rf.read()
+            if "[easycolab_gdrive]" in txt and "refresh_token" in txt and ADC_PUBLIC_CLIENT_PREFIX not in txt:
+                return txt
+        except Exception:
+            pass
+    return _build_rclone_drive_conf()
 
 
 def _unassign_endpoints_and_wait_quota_release(endpoints: list[str], wait_s: float = 8.0) -> int:
@@ -411,21 +530,27 @@ def cmd_stop_all():
                     rt = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
                     try:
                         rt.execute_code(
-                            "import os, urllib.request\n"
-                            "try:\n"
-                            "    urllib.request.urlopen(urllib.request.Request("
-                            "'http://127.0.0.1:27860/minimax_api/comfyui/sync_drive', "
+                            "import os, subprocess, urllib.request\n"
+                            "for _p in (27860, 7860):\n"
+                            "    try:\n"
+                            "        urllib.request.urlopen(urllib.request.Request("
+                            "f'http://127.0.0.1:{_p}/minimax_api/comfyui/sync_drive', "
                             "data=b'{}', headers={'Content-Type':'application/json'}, method='POST'), timeout=18)\n"
-                            "except Exception:\n"
-                            "    pass\n"
+                            "        break\n"
+                            "    except Exception:\n"
+                            "        pass\n"
                             "try:\n"
                             "    os.sync()\n"
                             "except Exception:\n"
                             "    pass\n"
                             "try:\n"
                             "    if os.path.isdir('/content/drive/MyDrive'):\n"
-                            "        from google.colab import drive\n"
-                            "        drive.flush_and_unmount()\n"
+                            "        try:\n"
+                            "            from google.colab import drive\n"
+                            "            drive.flush_and_unmount()\n"
+                            "        except Exception:\n"
+                            "            pass\n"
+                            "        subprocess.run(['bash', '-lc', 'fusermount3 -uz /content/drive/MyDrive || fusermount -uz /content/drive/MyDrive || umount /content/drive/MyDrive'], check=False)\n"
                             "except Exception:\n"
                             "    pass\n",
                             allow_stdin=False,
@@ -701,6 +826,724 @@ def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
     return s
 
 
+def _parse_colab_xssi_json(raw_text: str) -> dict:
+    txt = (raw_text or "").lstrip()
+    if txt.startswith(")]}'"):
+        txt = txt.split("\n", 1)[-1]
+    if not txt.strip():
+        return {}
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _open_url_in_system_browser(url: str) -> None:
+    try:
+        if webbrowser.open(url):
+            return
+    except Exception:
+        pass
+    if sys.platform == "darwin":
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+
+def _extract_rclone_authorize_token_json(raw_text: str) -> str:
+    """
+    解析 rclone authorize 输出中 ---> ... <--- 之间的凭证块，
+    兼容原始 JSON 格式以及新版 Base64 编码 JSON 格式，返回紧凑 JSON 字符串。
+    """
+    m = re.search(r"--->\s*(.+?)\s*<---", raw_text or "", re.DOTALL)
+    if not m:
+        return ""
+    blob = m.group(1).strip()
+    if not blob:
+        return ""
+
+    if blob.startswith("{"):
+        try:
+            obj = json.loads(blob)
+            if isinstance(obj, dict) and obj.get("access_token"):
+                return json.dumps(obj, separators=(",", ":"))
+        except Exception:
+            return ""
+        return ""
+
+    cleaned = re.sub(r"\s+", "", blob)
+    if not cleaned:
+        return ""
+    try:
+        b64_norm = cleaned.replace("+", "-").replace("/", "_")
+        padded = b64_norm + ("=" * (-len(b64_norm) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="strict")
+        outer = json.loads(decoded)
+        if not isinstance(outer, dict):
+            return ""
+        tok = outer.get("token")
+        if isinstance(tok, str):
+            tok = json.loads(tok)
+        if isinstance(tok, dict) and tok.get("access_token"):
+            return json.dumps(tok, separators=(",", ":"))
+        if outer.get("access_token"):
+            return json.dumps(outer, separators=(",", ":"))
+    except Exception:
+        pass
+    return ""
+
+
+def _exec_isolated_vm_code(target_session: SessionState, code: str, timeout: int = 90, retries: int = 3) -> list[dict]:
+    """使用独立临时内核与随机 session_id 在云端执行一次性脚本，不与保活 WebSocket 冲突，内置断线自动重试。"""
+    last_err = None
+    max_attempts = max(1, int(retries))
+    for attempt in range(max_attempts):
+        rt = None
+        try:
+            with _quiet_colab_cli():
+                rt = ColabRuntime(
+                    target_session.url,
+                    target_session.token,
+                    session_name=target_session.name,
+                    history=state.history,
+                    kernel_id=None,
+                    session_id=uuid.uuid4().hex,
+                )
+            with _quiet_colab_cli():
+                return rt.execute_code(code, allow_stdin=False, timeout=timeout)
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        finally:
+            if rt is not None:
+                with contextlib.suppress(Exception), _quiet_colab_cli():
+                    try:
+                        rt.stop(shutdown_kernel=True)
+                    except TypeError:
+                        rt.stop()
+    if last_err is not None:
+        raise last_err
+    return []
+
+
+def _extract_drive_ok_from_outputs(outputs) -> tuple[bool, str]:
+    for out in outputs or []:
+        txt = out.get("text") or ""
+        for line in txt.splitlines():
+            if line.startswith("EASYCOLAB_DRIVE_OK:"):
+                return True, line.split(":", 1)[1].strip()
+    return False, ""
+
+
+def _extract_drive_fail_from_outputs(outputs) -> str:
+    for out in outputs or []:
+        txt = out.get("text") or ""
+        for line in txt.splitlines():
+            if line.startswith("EASYCOLAB_DRIVE_FAIL:"):
+                return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _mount_rclone_conf_on_vm(target_session: SessionState, conf_text: str, log_fn=None) -> tuple[bool, str]:
+    """上传 rclone_drive.conf 至云端容器并通过 FUSE 挂载 Google Drive 到 /content/drive/MyDrive。"""
+    if not conf_text:
+        return False, "缺少 rclone 配置"
+
+    tmp_rc_fd, tmp_rc_path = tempfile.mkstemp(prefix="easycolab_rc_", suffix=".conf")
+    try:
+        with os.fdopen(tmp_rc_fd, "w", encoding="utf-8") as rcf:
+            rcf.write(conf_text)
+        os.chmod(tmp_rc_path, 0o600)
+        with _quiet_colab_cli():
+            ContentsClient(target_session).upload(tmp_rc_path, "content/.easycolab_rclone.conf")
+    finally:
+        if os.path.exists(tmp_rc_path):
+            with contextlib.suppress(Exception):
+                os.remove(tmp_rc_path)
+
+    vm_mount_code = r"""
+import os, shutil, subprocess, time, contextlib
+
+def _has_mount_entry():
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as mf:
+            return any(
+                len(ln.split()) >= 2 and ln.split()[1] in ("/content/drive/MyDrive", "/content/drive")
+                for ln in mf
+            )
+    except Exception:
+        return False
+
+def _unwedge_drive():
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["bash", "-lc", "fusermount3 -uz /content/drive/MyDrive || fusermount -uz /content/drive/MyDrive || umount -l /content/drive/MyDrive || true"],
+            check=False,
+        )
+    with contextlib.suppress(Exception):
+        subprocess.run(["pkill", "-9", "-f", "rclone mount easycolab_gdrive:"], check=False)
+
+def _is_real_drive():
+    if _has_mount_entry():
+        try:
+            r = subprocess.run(
+                ["timeout", "3", "stat", "/content/drive/MyDrive"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+        _unwedge_drive()
+        return False
+    return False
+
+rc_stage = "/content/.easycolab_rclone.conf"
+rc_dir = os.path.expanduser("~/.config/rclone")
+rc_dst = os.path.join(rc_dir, "rclone.conf")
+if os.path.exists(rc_stage):
+    os.makedirs(rc_dir, mode=0o700, exist_ok=True)
+    shutil.move(rc_stage, rc_dst)
+    os.chmod(rc_dst, 0o600)
+
+mount_log_path = "/tmp/.ec_rclone_mount.log"
+fail_detail = ""
+if not _is_real_drive():
+    if not shutil.which("rclone"):
+        subprocess.run(
+            ["bash", "-lc", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
+            check=False,
+        )
+    if not shutil.which("fusermount3"):
+        subprocess.run(["apt-get", "update", "-qq"], check=False)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "fuse3"], check=False)
+        if not shutil.which("fusermount3") and shutil.which("fusermount"):
+            with contextlib.suppress(Exception):
+                os.symlink(shutil.which("fusermount"), "/usr/local/bin/fusermount3")
+
+    if not shutil.which("rclone"):
+        fail_detail = "rclone_not_installed"
+    elif not os.path.exists("/dev/fuse"):
+        fail_detail = "missing_/dev/fuse"
+    elif not shutil.which("fusermount3"):
+        fail_detail = "missing_fusermount3"
+    else:
+        _unwedge_drive()
+        os.makedirs("/content/drive/MyDrive", exist_ok=True)
+        _mount_cmd = [
+            "rclone", "mount", "easycolab_gdrive:", "/content/drive/MyDrive",
+            "--config", rc_dst,
+            "--vfs-cache-mode", "writes",
+            "--vfs-cache-max-size", "2G",
+            "--vfs-cache-max-age", "15s",
+            "--vfs-write-back", "3s",
+            "--bwlimit", "80M:off",
+            "--vfs-read-chunk-size", "64M",
+            "--vfs-read-chunk-size-limit", "512M",
+            "--dir-cache-time", "5m",
+            "--poll-interval", "30s",
+            "--drive-chunk-size", "128M",
+            "--buffer-size", "64M",
+            "--allow-non-empty",
+        ]
+        try:
+            _help_res = subprocess.run(["rclone", "mount", "--help"], capture_output=True, text=True, timeout=5, check=False)
+            if "--vfs-read-chunk-streams" in ((_help_res.stdout or "") + (_help_res.stderr or "")):
+                _mount_cmd.extend(["--vfs-read-chunk-streams", "4"])
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            if os.path.exists(mount_log_path):
+                os.remove(mount_log_path)
+        mlog_f = open(mount_log_path, "wb")
+        proc = subprocess.Popen(
+            _mount_cmd,
+            start_new_session=True,
+            stdout=mlog_f,
+            stderr=subprocess.STDOUT,
+        )
+        mlog_f.close()
+        for _ in range(90):
+            if _has_mount_entry():
+                st_r = subprocess.run(
+                    ["timeout", "3", "stat", "/content/drive/MyDrive"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if st_r.returncode == 0:
+                    break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+
+if _is_real_drive():
+    os.makedirs("/content/drive/MyDrive/EasyColab_Models", exist_ok=True)
+    os.makedirs("/content/drive/MyDrive/EasyColab_Outputs", exist_ok=True)
+    _free_gb = shutil.disk_usage("/content/drive/MyDrive").free / (1024 ** 3)
+    print(f"EASYCOLAB_DRIVE_OK:{_free_gb:.1f}", flush=True)
+else:
+    if not fail_detail and os.path.exists(mount_log_path):
+        try:
+            _tail = [ln.strip() for ln in open(mount_log_path, "r", errors="replace").read().splitlines() if ln.strip()][-3:]
+            if _tail:
+                fail_detail = " | ".join(_tail)[:300]
+        except Exception:
+            pass
+    print(f"EASYCOLAB_DRIVE_FAIL:{fail_detail or 'rclone_mount_failed'}", flush=True)
+"""
+    outputs = _exec_isolated_vm_code(target_session, vm_mount_code, timeout=120)
+    ok, free_gb = _extract_drive_ok_from_outputs(outputs)
+    if ok:
+        msg = f"✅ Google Drive 云盘已自动挂载 (/content/drive/MyDrive，可用空间 {free_gb} GB)！"
+        if log_fn:
+            log_fn(msg)
+        return True, msg
+    fail_reason = _extract_drive_fail_from_outputs(outputs)
+    err_msg = f"⚠️ Google Drive rclone 挂载未成功 ({fail_reason})" if fail_reason else "⚠️ Google Drive rclone 挂载未成功"
+    if log_fn:
+        log_fn(err_msg)
+    return False, err_msg
+
+
+def _authorize_rclone_drive_via_loopback(target_session: SessionState, log_fn=None) -> str:
+    """
+    通过云端 rclone authorize + Mac 本机 127.0.0.1:53682 回环接力完成一次 Google Drive OAuth 授权，
+    并将永久凭证保存至 ~/.config/colab-cli/rclone_drive.conf。
+    """
+    if log_fn is None:
+        log_fn = lambda msg: print(f"WAKE_LOG: {msg}", flush=True)
+
+    step_a_code = r"""
+import os, re, shutil, subprocess, time, urllib.request, urllib.error, contextlib
+
+if not shutil.which("rclone"):
+    subprocess.run(
+        ["bash", "-lc", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
+        check=False,
+    )
+
+subprocess.run(["bash", "-lc", "pkill -9 -f 'rclone authorize' || true"], check=False)
+with contextlib.suppress(Exception):
+    if os.path.exists("/tmp/.ec_rc_auth.log"):
+        os.remove("/tmp/.ec_rc_auth.log")
+
+log_f = open("/tmp/.ec_rc_auth.log", "wb")
+subprocess.Popen(
+    ["rclone", "authorize", "drive", "--auth-no-open-browser"],
+    stdout=log_f,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+log_f.close()
+
+auth_local_url = ""
+for _ in range(30):
+    time.sleep(0.25)
+    if os.path.exists("/tmp/.ec_rc_auth.log"):
+        txt = open("/tmp/.ec_rc_auth.log", "r", errors="replace").read()
+        m = re.search(r"http://127\.0\.0\.1:53682/auth\?state=[^\s]+", txt)
+        if m:
+            auth_local_url = m.group(0).strip()
+            break
+
+if auth_local_url:
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    google_url = ""
+    try:
+        with opener.open(auth_local_url, timeout=8) as resp:
+            google_url = str(resp.headers.get("Location") or "").strip()
+    except urllib.error.HTTPError as e:
+        google_url = str(e.headers.get("Location") or "").strip()
+    except Exception as e:
+        print("EASYCOLAB_RC_AUTH_ERR:" + str(e), flush=True)
+
+    if google_url.startswith("https://"):
+        print("EASYCOLAB_RC_AUTH_URL:" + google_url, flush=True)
+    else:
+        print("EASYCOLAB_RC_AUTH_ERR:missing_google_redirect", flush=True)
+else:
+    raw_log = ""
+    if os.path.exists("/tmp/.ec_rc_auth.log"):
+        raw_log = " | ".join([ln.strip() for ln in open("/tmp/.ec_rc_auth.log", "r", errors="replace").read().splitlines() if ln.strip()][-3:])[:240]
+    print("EASYCOLAB_RC_AUTH_ERR:missing_local_auth_url" + (f" ({raw_log})" if raw_log else ""), flush=True)
+"""
+    outs_a = _exec_isolated_vm_code(target_session, step_a_code, timeout=90)
+    google_url = ""
+    step_a_err = ""
+    for out in outs_a:
+        for line in (out.get("text") or "").splitlines():
+            if line.startswith("EASYCOLAB_RC_AUTH_URL:"):
+                google_url = line.split(":", 1)[1].strip()
+                break
+            if line.startswith("EASYCOLAB_RC_AUTH_ERR:"):
+                step_a_err = line.split(":", 1)[1].strip()
+    if not google_url:
+        detail = f" ({step_a_err})" if step_a_err else ""
+        log_fn(f"⚠️ 未能获取 Google Drive 回环授权链接{detail}")
+        return ""
+
+    callback_state = {"path": ""}
+
+    class _ReusableHTTPServer(http.server.HTTPServer):
+        allow_reuse_address = True
+
+    class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "code" in qs or "error" in qs:
+                callback_state["path"] = self.path
+                body_msg = (
+                    "<h2>✅ Google Drive 云盘授权成功！</h2><p>EasyColab 正在自动挂载云盘并同步模型，现在可以关闭此页面。</p>"
+                    if "code" in qs
+                    else "<h2>⚠️ Google Drive 授权已取消</h2><p>可关闭此页面后在客户端重新点击「挂载云盘」。</p>"
+                )
+                html = f'<html><head><meta charset="utf-8"><title>EasyColab</title></head><body style="font-family:-apple-system,sans-serif;padding:48px;text-align:center;">{body_msg}</body></html>'
+                payload = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(204)
+                self.end_headers()
+
+    try:
+        srv = _ReusableHTTPServer(("127.0.0.1", 53682), _CallbackHandler)
+    except Exception as bind_err:
+        log_fn(f"⚠️ 本地授权回调端口 53682 被占用：{bind_err}")
+        return ""
+
+    srv.timeout = 2.0
+    try:
+        log_fn("📂 首次挂载 Google Drive 需授权一次（授权后永久生效，后续换机自动静默挂载）：已在浏览器打开授权页，请点击「允许」...")
+        _open_url_in_system_browser(google_url)
+        deadline = time.time() + 180.0
+        while time.time() < deadline and not callback_state["path"]:
+            srv.handle_request()
+    finally:
+        with contextlib.suppress(Exception):
+            srv.server_close()
+
+    cb_path = callback_state["path"]
+    if not cb_path:
+        log_fn("⚠️ 等待 Google Drive 浏览器授权回调超时（180 秒内未收到回调）")
+        return ""
+    if "code=" not in cb_path:
+        log_fn(f"⚠️ Google Drive 授权未完成或已取消（回调参数：{cb_path[:120]}）")
+        return ""
+
+    step_c_code = (
+        f"CALLBACK_PATH = {repr(cb_path)}\n"
+        + r"""
+import os, subprocess, time, urllib.request, urllib.error, contextlib
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open("http://127.0.0.1:53682" + CALLBACK_PATH, timeout=20) as resp:
+        resp.read()
+except urllib.error.HTTPError as e:
+    body = ""
+    with contextlib.suppress(Exception):
+        body = e.read().decode("utf-8", errors="replace").strip()[:200]
+    print(f"EASYCOLAB_RC_CB_ERR:HTTP {e.code} {body}", flush=True)
+except Exception as e:
+    print(f"EASYCOLAB_RC_CB_ERR:{type(e).__name__}: {e}", flush=True)
+
+log_txt = ""
+for _ in range(50):
+    time.sleep(0.3)
+    if os.path.exists("/tmp/.ec_rc_auth.log"):
+        txt = open("/tmp/.ec_rc_auth.log", "r", errors="replace").read()
+        log_txt = txt
+        if "--->" in txt and "<---" in txt:
+            break
+
+print("EASYCOLAB_RC_LOG_BEGIN", flush=True)
+print(log_txt[-4000:], flush=True)
+print("EASYCOLAB_RC_LOG_END", flush=True)
+with contextlib.suppress(Exception):
+    if os.path.exists("/tmp/.ec_rc_auth.log"):
+        os.remove("/tmp/.ec_rc_auth.log")
+subprocess.run(["bash", "-lc", "pkill -9 -f 'rclone authorize' || true"], check=False)
+"""
+    )
+    outs_c = _exec_isolated_vm_code(target_session, step_c_code, timeout=60)
+    vm_out = "\n".join(o.get("text") or "" for o in outs_c)
+    token_json = _extract_rclone_authorize_token_json(vm_out)
+    if not token_json:
+        cb_errs = [
+            ln.split(":", 1)[1].strip()
+            for ln in vm_out.splitlines()
+            if ln.startswith("EASYCOLAB_RC_CB_ERR:")
+        ]
+        err_lines = [
+            ln.strip()
+            for ln in vm_out.splitlines()
+            if any(k in ln for k in ("Error:", "ERROR", "Failed", "failed", "Description:"))
+        ]
+        summary = " | ".join((cb_errs + err_lines)[-2:])[:240]
+        log_fn(
+            f"⚠️ 云端 rclone 换取 Google Drive 凭据失败：{summary}"
+            if summary
+            else "⚠️ 云端 rclone 换取 Google Drive 凭据失败（未输出有效 token）"
+        )
+        return ""
+
+    conf_text = (
+        "[easycolab_gdrive]\n"
+        "type = drive\n"
+        "scope = drive\n"
+        f"token = {token_json}\n"
+    )
+    os.makedirs(os.path.dirname(RCLONE_DRIVE_CONF_PATH), mode=0o700, exist_ok=True)
+    with open(RCLONE_DRIVE_CONF_PATH, "w", encoding="utf-8") as wf:
+        wf.write(conf_text)
+    with contextlib.suppress(OSError):
+        os.chmod(RCLONE_DRIVE_CONF_PATH, 0o600)
+    return conf_text
+
+
+def _try_mount_google_drive_dfs_silent(target_session: SessionState, log_fn=None) -> tuple[bool, str]:
+    """仅当账号或实例已具备静默授权凭据时，通过原生 DriveFS 无弹窗挂载 Google Drive。"""
+    if log_fn is None:
+        log_fn = lambda msg: print(f"WAKE_LOG: {msg}", flush=True)
+
+    def _on_kid(kid):
+        if not target_session.kernel_id:
+            target_session.kernel_id = kid
+            with _quiet_colab_cli():
+                state.store.add(target_session)
+
+    mount_code = r"""
+import os, shutil, urllib.request
+
+def _is_real_drive():
+    return (
+        os.path.isdir("/content/drive/MyDrive")
+        and os.path.exists("/content")
+        and os.stat("/content/drive/MyDrive").st_dev != os.stat("/content").st_dev
+    )
+
+def _probe_ephem_creds():
+    addr = os.environ.get("TBE_EPHEM_CREDS_ADDR", "").strip()
+    if not addr:
+        return False
+    base = addr if addr.startswith(("http://", "https://")) else f"http://{addr}"
+    req = urllib.request.Request(
+        f"{base.rstrip('/')}/computeMetadata/v1/instance/guest-attributes/auth/user-id",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as resp:
+            return getattr(resp, "status", 0) == 200
+    except Exception:
+        return False
+
+if not _is_real_drive():
+    from google.colab import drive, _message
+    if _probe_ephem_creds():
+        _orig_br = _message.blocking_request
+        _message.blocking_request = lambda *a, **kw: {}
+        try:
+            drive.mount("/content/drive", timeout_ms=45000)
+        finally:
+            _message.blocking_request = _orig_br
+    else:
+        drive.mount("/content/drive", timeout_ms=45000)
+
+if _is_real_drive():
+    os.makedirs("/content/drive/MyDrive/EasyColab_Models", exist_ok=True)
+    os.makedirs("/content/drive/MyDrive/EasyColab_Outputs", exist_ok=True)
+    _free_gb = shutil.disk_usage("/content/drive/MyDrive").free / (1024 ** 3)
+    print(f"EASYCOLAB_DRIVE_OK:{_free_gb:.1f}", flush=True)
+else:
+    print("EASYCOLAB_DRIVE_FAIL:mount_check_failed", flush=True)
+"""
+
+    def _run_mount_once(use_saved_kernel: bool):
+        with _quiet_colab_cli():
+            rt = ColabRuntime(
+                target_session.url,
+                target_session.token,
+                session_name=target_session.name,
+                history=state.history,
+                kernel_id=target_session.kernel_id if use_saved_kernel else None,
+                session_id=uuid.uuid4().hex,
+                on_kernel_started=_on_kid,
+            )
+
+        def _drivefs_hook(deserialize_msg, wsclient):
+            content = deserialize_msg.get("content", {})
+            if content.get("request", {}).get("authType") != "dfs_ephemeral":
+                return False
+
+            colab_msg_id = deserialize_msg.get("metadata", {}).get("colab_msg_id")
+            base_params = {
+                "authuser": "0",
+                "authtype": "dfs_ephemeral",
+                "version": "2",
+                "dryrun": "true",
+                "propagate": "true",
+                "record": "false",
+            }
+            base_headers = {
+                "Accept": "application/json",
+                "X-Colab-Client-Agent": "colab-cli",
+            }
+
+            propagated = False
+            try:
+                colab_domain = getattr(getattr(state, "_client", None), "colab_domain", None) or "https://colab.research.google.com"
+                prop_url = f"{colab_domain.rstrip('/')}/tun/m/credentials-propagation/{target_session.endpoint}"
+                auth_sess = _headless_get_authorized_session()
+                r_get = auth_sess.request("GET", prop_url, params=base_params, headers=base_headers, timeout=15)
+                tok = str(_parse_colab_xssi_json(r_get.text).get("token") or "") if r_get.status_code == 200 else ""
+                r_post = auth_sess.request(
+                    "POST",
+                    prop_url,
+                    params=base_params,
+                    headers={**base_headers, "x-goog-colab-token": tok},
+                    files={"file_id": (None, "empty.ipynb")},
+                    timeout=15,
+                )
+                if bool(_parse_colab_xssi_json(r_post.text).get("success")):
+                    prop_params = {**base_params, "dryrun": "false"}
+                    r_get2 = auth_sess.request("GET", prop_url, params=prop_params, headers=base_headers, timeout=15)
+                    tok2 = str(_parse_colab_xssi_json(r_get2.text).get("token") or "") if r_get2.status_code == 200 else tok
+                    r_prop = auth_sess.request(
+                        "POST",
+                        prop_url,
+                        params=prop_params,
+                        headers={**base_headers, "x-goog-colab-token": tok2},
+                        files={"file_id": (None, "empty.ipynb")},
+                        timeout=15,
+                    )
+                    propagated = r_prop.status_code == 200 and _parse_colab_xssi_json(r_prop.text).get("success") is not False
+            except Exception:
+                propagated = False
+
+            val = {"type": "colab_reply", "colab_msg_id": colab_msg_id}
+            if not propagated:
+                val["error"] = "Drive authorization not ready silently"
+            reply = wsclient.session.msg("input_reply", {"value": val})
+            if "header" in deserialize_msg:
+                reply["parent_header"] = deserialize_msg["header"]
+            with contextlib.suppress(Exception):
+                wsclient.stdin_channel.send(reply)
+            return True
+
+        rt.colab_request_hook = _drivefs_hook
+        try:
+            with _quiet_colab_cli():
+                return rt.execute_code(
+                    mount_code,
+                    allow_stdin=True,
+                    stdin_hook=lambda _prompt="": "",
+                    timeout=50,
+                )
+        finally:
+            with contextlib.suppress(Exception), _quiet_colab_cli():
+                try:
+                    rt.stop(shutdown_kernel=not use_saved_kernel)
+                except TypeError:
+                    rt.stop()
+
+    try:
+        try:
+            outputs = _run_mount_once(use_saved_kernel=True)
+        except Exception:
+            target_session.kernel_id = None
+            target_session.session_id = None
+            outputs = _run_mount_once(use_saved_kernel=False)
+        ok, free_gb = _extract_drive_ok_from_outputs(outputs)
+        if ok:
+            msg = f"✅ Google Drive 云盘已自动挂载 (/content/drive/MyDrive，可用空间 {free_gb} GB)！"
+            log_fn(msg)
+            return True, msg
+    except Exception:
+        pass
+    return False, ""
+
+
+def _try_mount_google_drive_native(target_session: SessionState, log_fn=None, interactive: bool = True) -> tuple[bool, str]:
+    """
+    自动挂载 Google Drive（支持永久凭据静默挂载 + 首次 127.0.0.1:53682 回环直连授权）：
+    1. 优先使用已保存的 ~/.config/colab-cli/rclone_drive.conf（或自有 OAuth）零弹窗极速挂载；
+    2. 次选静默检测 Colab 原生 DriveFS 是否已授权；
+    3. 若均未就绪且 interactive=True，通过 rclone authorize + 本地 127.0.0.1:53682 回环接力完成一次授权后挂载。
+    """
+    if log_fn is None:
+        log_fn = lambda msg: print(f"WAKE_LOG: {msg}", flush=True)
+
+    if not getattr(target_session, "url", "") or not getattr(target_session, "token", "") or not getattr(target_session, "endpoint", ""):
+        return False, "缺少实例连接参数"
+
+    diag_warnings: list[str] = []
+
+    def _emit_log(m: str):
+        if m and m.startswith("⚠️"):
+            diag_warnings.append(m)
+        log_fn(m)
+
+    _emit_log("📂 正在自动挂载 Google Drive 云盘...")
+
+    saved_conf = _load_or_build_rclone_drive_conf()
+    if saved_conf:
+        try:
+            ok, msg = _mount_rclone_conf_on_vm(target_session, saved_conf, log_fn=_emit_log)
+            if ok:
+                return True, msg
+        except Exception as mount_err:
+            _emit_log(f"⚠️ 已保存的云盘凭据挂载失败 ({mount_err})，尝试重新授权...")
+
+    ok_silent, msg_silent = _try_mount_google_drive_dfs_silent(target_session, log_fn=_emit_log)
+    if ok_silent:
+        return True, msg_silent
+
+    if interactive:
+        try:
+            conf_text = _authorize_rclone_drive_via_loopback(target_session, log_fn=_emit_log)
+            if conf_text:
+                ok_new, msg_new = _mount_rclone_conf_on_vm(target_session, conf_text, log_fn=_emit_log)
+                if ok_new:
+                    return True, msg_new
+                if msg_new and msg_new not in diag_warnings:
+                    diag_warnings.append(msg_new)
+        except Exception as auth_err:
+            warn = f"⚠️ Google Drive 授权挂载失败 ({auth_err})，本次回退使用实例本地高速磁盘"
+            _emit_log(warn)
+            return False, warn
+
+    if diag_warnings:
+        last_reason = diag_warnings[-1].lstrip("⚠️").strip()
+        warn_msg = f"⚠️ Google Drive 挂载失败：{last_reason}（本次回退使用实例本地高速磁盘）"
+    else:
+        warn_msg = "⚠️ Google Drive 未完成授权挂载，本次回退使用实例本地高速磁盘"
+    log_fn(warn_msg)
+    return False, warn_msg
+
+
 def cmd_wake(gpu_type: str, app_py_path: str):
     """
     无浏览器一键唤醒 Colab GPU 并自动部署 EasyColab 多模型服务端：
@@ -817,22 +1660,24 @@ def cmd_wake(gpu_type: str, app_py_path: str):
                 time.sleep(2.5)
 
         contents.upload(os.path.join(os.path.dirname(app_py_path), "runtime_auth.py"), "content/runtime_auth.py")
-        rclone_conf_text = _build_rclone_drive_conf()
-        if rclone_conf_text:
-            tmp_rc_fd, tmp_rc_path = tempfile.mkstemp(prefix="easycolab_rc_", suffix=".conf")
-            try:
-                with os.fdopen(tmp_rc_fd, "w", encoding="utf-8") as rcf:
-                    rcf.write(rclone_conf_text)
-                os.chmod(tmp_rc_path, 0o600)
-                contents.upload(tmp_rc_path, "content/.easycolab_rclone.conf")
-            except Exception:
-                pass
-            finally:
-                if os.path.exists(tmp_rc_path):
-                    try:
-                        os.remove(tmp_rc_path)
-                    except Exception:
-                        pass
+        drive_ok, _ = _try_mount_google_drive_native(target_session)
+        if not drive_ok:
+            rclone_conf_text = _load_or_build_rclone_drive_conf()
+            if rclone_conf_text:
+                tmp_rc_fd, tmp_rc_path = tempfile.mkstemp(prefix="easycolab_rc_", suffix=".conf")
+                try:
+                    with os.fdopen(tmp_rc_fd, "w", encoding="utf-8") as rcf:
+                        rcf.write(rclone_conf_text)
+                    os.chmod(tmp_rc_path, 0o600)
+                    contents.upload(tmp_rc_path, "content/.easycolab_rclone.conf")
+                except Exception:
+                    pass
+                finally:
+                    if os.path.exists(tmp_rc_path):
+                        try:
+                            os.remove(tmp_rc_path)
+                        except Exception:
+                            pass
 
         print("WAKE_LOG: 正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)...", flush=True)
         boot_code = r"""
@@ -864,45 +1709,83 @@ elif os.path.exists(rc_existing):
     except Exception:
         pass
 
-_native_drive_ok = (
-    os.path.isdir("/content/drive/MyDrive")
-    and os.path.exists("/content")
-    and os.stat("/content/drive/MyDrive").st_dev != os.stat("/content").st_dev
-)
+def _drive_mount_healthy():
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as mf:
+            has_entry = any(
+                len(ln.split()) >= 2 and ln.split()[1] in ("/content/drive/MyDrive", "/content/drive")
+                for ln in mf
+            )
+        if not has_entry:
+            return False
+        return (
+            subprocess.run(
+                ["timeout", "3", "stat", "/content/drive/MyDrive"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
+
+_native_drive_ok = _drive_mount_healthy()
 if not _native_drive_ok and os.path.exists(rc_existing):
     if not shutil.which("rclone"):
         subprocess.run(
             ["bash", "-lc", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
             check=False,
         )
-    if shutil.which("rclone") and not os.path.ismount("/content/drive/MyDrive"):
-        mk_res = subprocess.run(["rclone", "mkdir", "easycolab_gdrive:EasyColab_Drive"], check=False)
-        if mk_res.returncode == 0 and os.path.exists("/dev/fuse") and (shutil.which("fusermount3") or shutil.which("fusermount")):
+    if not shutil.which("fusermount3"):
+        subprocess.run(["apt-get", "update", "-qq"], check=False)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "fuse3"], check=False)
+        if not shutil.which("fusermount3") and shutil.which("fusermount"):
+            try:
+                os.symlink(shutil.which("fusermount"), "/usr/local/bin/fusermount3")
+            except Exception:
+                pass
+    if shutil.which("rclone") and not _drive_mount_healthy():
+        subprocess.run(
+            ["bash", "-lc", "fusermount3 -uz /content/drive/MyDrive || fusermount -uz /content/drive/MyDrive || umount -l /content/drive/MyDrive || true"],
+            check=False,
+        )
+        subprocess.run(["pkill", "-9", "-f", "rclone mount easycolab_gdrive:"], check=False)
+        if os.path.exists("/dev/fuse") and shutil.which("fusermount3"):
             os.makedirs("/content/drive/MyDrive", exist_ok=True)
+            _mount_cmd = [
+                "rclone", "mount", "easycolab_gdrive:", "/content/drive/MyDrive",
+                "--config", rc_existing,
+                "--vfs-cache-mode", "writes",
+                "--vfs-cache-max-size", "2G",
+                "--vfs-cache-max-age", "15s",
+                "--vfs-write-back", "3s",
+                "--bwlimit", "80M:off",
+                "--vfs-read-chunk-size", "64M",
+                "--vfs-read-chunk-size-limit", "512M",
+                "--dir-cache-time", "5m",
+                "--poll-interval", "30s",
+                "--drive-chunk-size", "128M",
+                "--buffer-size", "64M",
+                "--allow-non-empty",
+            ]
+            try:
+                _help_res = subprocess.run(["rclone", "mount", "--help"], capture_output=True, text=True, timeout=5, check=False)
+                if "--vfs-read-chunk-streams" in ((_help_res.stdout or "") + (_help_res.stderr or "")):
+                    _mount_cmd.extend(["--vfs-read-chunk-streams", "4"])
+            except Exception:
+                pass
             subprocess.Popen(
-                [
-                    "rclone", "mount", "easycolab_gdrive:EasyColab_Drive", "/content/drive/MyDrive",
-                    "--vfs-cache-mode", "writes",
-                    "--vfs-write-back", "3s",
-                    "--dir-cache-time", "15s",
-                    "--drive-chunk-size", "64M",
-                    "--buffer-size", "32M",
-                    "--allow-non-empty",
-                ],
+                _mount_cmd,
+                start_new_session=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            for _ in range(10):
-                if os.path.ismount("/content/drive/MyDrive"):
+            for _ in range(60):
+                if _drive_mount_healthy():
                     print("✅ 已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", flush=True)
                     break
                 time.sleep(0.5)
-            else:
-                try:
-                    if not os.listdir("/content/drive/MyDrive"):
-                        os.rmdir("/content/drive/MyDrive")
-                except Exception:
-                    pass
 
 # 1. 如果尚未安装 DiffSynth-Studio，自动快速安装 (含最新 transformers 以支持 Qwen3.8-27B)
 if not os.path.exists("/content/DiffSynth-Studio"):
@@ -924,6 +1807,9 @@ else:
 subprocess.run(["pkill", "-f", "python.*/content/app.py"], check=False)
 subprocess.run(["pkill", "-f", "llama-server"], check=False)
 time.sleep(1)
+subprocess.run(["pkill", "-9", "-f", "python.*/content/app.py"], check=False)
+subprocess.run(["pkill", "-f", "nginx.*easycolab-auth-"], check=False)
+subprocess.run(["pkill", "-f", "frpc_linux_amd64"], check=False)
 
 # 3. 后台启动 /content/app.py 并等待 gradio.live 链接生成
 log_path = "/content/easycolab_server.log"
@@ -1269,7 +2155,7 @@ def cmd_keepalive():
             try:
                 active_kid = _resolve_or_start_remote_kernel(s, timeout_s=12.0)
                 ws = _open_colab_proxy_ws(s, active_kid, timeout_s=15.0)
-                if _send_proxy_ws_heartbeat(ws, s.session_id or uuid.uuid4().hex, touch_client_hb=True):
+                if _send_proxy_ws_heartbeat(ws, s.session_id or uuid.uuid4().hex, touch_client_hb=False):
                     touched += 1
                 else:
                     warnings.append(f"{s.name}: heartbeat closed")
@@ -1490,6 +2376,136 @@ def cmd_keepalive_daemon():
         _close_all_ws()
 
 
+def cmd_mount_drive():
+    """在线为当前运行中的 Colab 实例自动挂载 Google Drive（无需重启服务），并触发本地模型权重后台同步至云盘。"""
+    if not _has_valid_token():
+        print(json.dumps({"ok": False, "mounted": False, "error": "尚未绑定 Google 账号，请先完成授权登录"}))
+        return
+
+    try:
+        local_sessions, _ = _sync_and_adopt_sessions()
+        if not local_sessions:
+            print(json.dumps({"ok": False, "mounted": False, "error": "当前账号下未检测到运行中的 Colab 实例"}))
+            return
+
+        target_session = local_sessions.get("easycolab") or next(iter(local_sessions.values()))
+        diag_logs: list[str] = []
+
+        def _mount_log(m: str):
+            diag_logs.append(m)
+            print(m, file=sys.stderr, flush=True)
+
+        ok, msg = _try_mount_google_drive_native(
+            target_session,
+            log_fn=_mount_log,
+        )
+        if ok:
+            sync_code = r"""
+import os, json, shutil, subprocess, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+synced_via_api = False
+for _p in (27860, 7860):
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{_p}/minimax_api/sync_drive_models",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=15) as r:
+            if r.status == 200:
+                synced_via_api = True
+                break
+    except Exception:
+        pass
+
+if not synced_via_api and os.path.isdir("/content/drive/MyDrive"):
+    bg_script = '''
+import os, shutil, subprocess
+drive_root = "/content/drive/MyDrive/EasyColab_Models"
+os.makedirs(drive_root, exist_ok=True)
+builtin_map = {
+    "minimax_h3": "MiniMaxAI/MiniMax-H3",
+    "minimax_h3_image": "MiniMaxAI/MiniMax-H3-Image",
+    "qwen38_27b": "Qwen/Qwen3.8-27B",
+    "qwen38_27b_gguf": "unsloth/Qwen3.8-27B-GGUF",
+    "qwen_image_21": "Qwen/Qwen-Image-2.1",
+    "z_image_turbo": "Tongyi-MAI/Z-Image-Turbo",
+}
+tasks = []
+local_root = "/content/models"
+if os.path.isdir(local_root):
+    for owner in os.listdir(local_root):
+        if owner.startswith("_"):
+            continue
+        owner_dir = os.path.join(local_root, owner)
+        if not os.path.isdir(owner_dir):
+            continue
+        for repo in os.listdir(owner_dir):
+            src_base = os.path.join(owner_dir, repo)
+            if not os.path.isdir(src_base):
+                continue
+            for root, _, files in os.walk(src_base):
+                for fn in files:
+                    sp = os.path.join(root, fn)
+                    if os.path.islink(sp) or not os.path.isfile(sp) or os.path.getsize(sp) <= 65536:
+                        continue
+                    rel = os.path.relpath(sp, src_base)
+                    dp = os.path.join(drive_root, owner, repo, rel)
+                    if not (os.path.exists(dp) and os.path.getsize(dp) == os.path.getsize(sp)):
+                        tasks.append((sp, dp))
+shm_root = "/dev/shm/EasyColab_Models"
+if os.path.isdir(shm_root):
+    for mid in os.listdir(shm_root):
+        repo_sub = builtin_map.get(mid)
+        if not repo_sub:
+            continue
+        src_base = os.path.join(shm_root, mid)
+        for root, _, files in os.walk(src_base):
+            for fn in files:
+                sp = os.path.join(root, fn)
+                if os.path.islink(sp) or not os.path.isfile(sp) or os.path.getsize(sp) <= 65536:
+                    continue
+                rel = os.path.relpath(sp, src_base)
+                dp = os.path.join(drive_root, repo_sub, rel)
+                if not (os.path.exists(dp) and os.path.getsize(dp) == os.path.getsize(sp)):
+                    tasks.append((sp, dp))
+need = sum(os.path.getsize(sp) for sp, _ in tasks)
+rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+if need > 0 and shutil.disk_usage("/content/drive/MyDrive").free >= need + 2 * (1024 ** 3):
+    if os.path.exists(rc_conf) and shutil.which("rclone"):
+        for sp, dp in sorted(tasks, key=lambda x: os.path.getsize(x[0])):
+            rel_dst = os.path.relpath(dp, "/content/drive/MyDrive")
+            subprocess.run([
+                "rclone", "copyto", sp, f"easycolab_gdrive:{rel_dst}",
+                "--config", rc_conf, "--drive-chunk-size", "128M", "--tpslimit", "2", "--retries", "6",
+            ], check=False)
+    else:
+        for sp, dp in tasks:
+            try:
+                if shutil.disk_usage("/content").free < os.path.getsize(sp) + 8 * (1024 ** 3):
+                    continue
+                os.makedirs(os.path.dirname(dp), exist_ok=True)
+                tmp = dp + ".syncing"
+                with open(sp, "rb") as rf, open(tmp, "wb") as wf:
+                    shutil.copyfileobj(rf, wf, length=32 * 1024 * 1024)
+                os.replace(tmp, dp)
+                with open(dp, "rb") as df:
+                    os.fsync(df.fileno())
+            except Exception:
+                pass
+'''
+    subprocess.Popen([sys.executable, "-c", bg_script], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
+            try:
+                _exec_isolated_vm_code(target_session, sync_code, timeout=25)
+            except Exception:
+                pass
+        print(json.dumps({"ok": ok, "mounted": ok, "message": msg, "logs": diag_logs}, ensure_ascii=False))
+    except Exception as e:
+        print(json.dumps({"ok": False, "mounted": False, "error": str(e)}, ensure_ascii=False))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1509,6 +2525,7 @@ def main(argv=None):
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"),
     )
 
+    sub.add_parser("mount_drive")
     sub.add_parser("keepalive")
     sub.add_parser("keepalive_daemon")
     sub.add_parser("stop_all")
@@ -1524,6 +2541,8 @@ def main(argv=None):
         cmd_auth_code(args.code)
     elif args.cmd == "wake":
         cmd_wake(args.gpu, args.app_py)
+    elif args.cmd == "mount_drive":
+        cmd_mount_drive()
     elif args.cmd == "keepalive":
         cmd_keepalive()
     elif args.cmd == "keepalive_daemon":

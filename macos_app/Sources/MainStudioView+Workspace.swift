@@ -1577,7 +1577,7 @@ extension MainStudioView {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .padding(6)
                 } else if let player = vm.player {
-                    VideoPlayer(player: player)
+                    SafeAVPlayerView(player: player)
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                 } else {
                     VStack(spacing: 8) {

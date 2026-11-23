@@ -22,6 +22,9 @@ for res_file in "VERSION" "app.py" "EasyColab_Server.ipynb"; do
         cp -f "${PROJECT_ROOT}/${res_file}" "${APP_BUNDLE}/${res_file}"
     fi
 done
+if [ -f "${SCRIPT_DIR}/PrivacyInfo.xcprivacy" ]; then
+    cp -f "${SCRIPT_DIR}/PrivacyInfo.xcprivacy" "${APP_BUNDLE}/PrivacyInfo.xcprivacy"
+fi
 
 GOOGLE_OAUTH_SCHEME="$(/usr/bin/python3 -c '
 import re, pathlib, sys

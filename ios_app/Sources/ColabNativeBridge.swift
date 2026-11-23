@@ -275,7 +275,7 @@ actor ColabNativeBridge {
         let callbackScheme: String?
         let redirectURI: String
 
-        if preferCustomScheme && client.clientId.hasSuffix(suffix) {
+        if preferCustomScheme && !hasCustomOAuthConfig() && client.clientId.hasSuffix(suffix) {
             let prefix = String(client.clientId.dropLast(suffix.count))
             let scheme = "com.googleusercontent.apps.\(prefix)"
             callbackScheme = scheme
@@ -751,6 +751,7 @@ actor ColabNativeBridge {
 
     private func buildRcloneDriveConf() async -> String? {
         guard let creds = try? await validAccessToken(), !creds.refreshToken.isEmpty else { return nil }
+        if creds.clientId.hasPrefix("764086051850-") { return nil }
         let driveScope = creds.scopes.contains(where: { $0.hasSuffix("/drive") })
             ? "drive"
             : (creds.scopes.contains(where: { $0.contains("drive.file") }) ? "drive.file" : "")
@@ -1217,7 +1218,7 @@ else:
             saveSessionRecord(updated)
             _ = try? await executeCodeOnKernel(
                 session: updated,
-                code: "import pathlib; pathlib.Path('/tmp/.easycolab_client_hb').touch(); _easycolab_hb = 1",
+                code: "import pathlib; pathlib.Path('/tmp/.easycolab_proxy_hb').touch(); _easycolab_hb = 1",
                 timeout: 12
             )
         }

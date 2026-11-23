@@ -16,6 +16,8 @@ import base64
 import contextlib
 import secrets
 import signal
+import struct
+import tarfile
 try:
     from runtime_auth import authenticated_ingress, COMFY_BACKEND, COMFY_INGRESS, GRADIO_BACKEND, GRADIO_INGRESS
 except ImportError:
@@ -30,7 +32,7 @@ if __name__ == "__main__" and not _DEPLOY_PASSWORD and (authenticated_ingress is
 import subprocess
 import threading
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Tuple, Dict, Any
 
 # ==============================================================================
@@ -135,7 +137,13 @@ def ensure_runtime_dependencies():
 
 
 ensure_runtime_dependencies()
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+try:
+    import importlib.metadata as _hf_im
+    if int((_hf_im.version("huggingface_hub").split(".")[0] or "1")) < 1:
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+except Exception:
+    pass
 # 强制 DiffSynth-Studio 所有内置下载走 HuggingFace 国际高速源 (彻底杜绝回退到国内 ModelScope 导致 1~2MB/s)
 os.environ["DIFFSYNTH_DOWNLOAD_SOURCE"] = "huggingface"
 # 将 DiskMap 的句柄缓冲阈值扩大至 1TB，避免加载 33B 模型时频繁关闭/重开 safetensors 映射
@@ -1084,6 +1092,7 @@ from pydantic import BaseModel
 # ==============================================================================
 BOOT_TIME = time.time()
 LAST_ACTIVE_TIME = time.time()
+_IDLE_AUTO_RELEASE_TRIGGERED = False
 try:
     IDLE_TIMEOUT_MINUTES = int(os.environ.get("EASYCOLAB_IDLE_TIMEOUT_MINUTES", "30").strip())
 except Exception:
@@ -1103,11 +1112,51 @@ API_AUTH_KEY = INITIAL_API_KEY
 API_KEY_LOCK = threading.Lock()
 API_REQUEST_COUNT = 0
 GPU_LOCK = threading.Lock()
+MODEL_STAGE_LOCK = threading.Lock()
+_MODEL_TASK_DISPATCH_LOCK = threading.Lock()
 _ACTIVE_API_STREAMS = 0
 _ACTIVE_API_STREAMS_LOCK = threading.Lock()
 ABORT_GENERATION_EVENT = threading.Event()
+LOAD_CANCEL_EVENT = threading.Event()
+_PREWARM_ABORT_EVENT = threading.Event()
+_FOREGROUND_DRIVE_COND = threading.Condition()
+_FOREGROUND_DRIVE_READ_COUNT = 0
+_RCLONE_CONF_LOCK = threading.Lock()
 JOBS: Dict[str, Dict[str, Any]] = {}
 _JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+
+
+@contextlib.contextmanager
+def _foreground_drive_read_scope():
+    """标记前台模型云盘预热正在进行，立即中止空闲预热并挂起后台上传/同步"""
+    global _FOREGROUND_DRIVE_READ_COUNT
+    _PREWARM_ABORT_EVENT.set()
+    with _FOREGROUND_DRIVE_COND:
+        _FOREGROUND_DRIVE_READ_COUNT += 1
+        _FOREGROUND_DRIVE_COND.notify_all()
+    try:
+        yield
+    finally:
+        with _FOREGROUND_DRIVE_COND:
+            _FOREGROUND_DRIVE_READ_COUNT = max(0, _FOREGROUND_DRIVE_READ_COUNT - 1)
+            _FOREGROUND_DRIVE_COND.notify_all()
+
+
+def _is_foreground_drive_busy() -> bool:
+    if _FOREGROUND_DRIVE_READ_COUNT > 0:
+        return True
+    st = globals().get("MODEL_DOWNLOAD_STATE") or {}
+    return bool(st.get("is_loading_vram"))
+
+
+def _wait_for_foreground_drive_idle(timeout_s: float = 120.0) -> None:
+    deadline = time.time() + max(0.0, float(timeout_s))
+    with _FOREGROUND_DRIVE_COND:
+        while _is_foreground_drive_busy():
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            _FOREGROUND_DRIVE_COND.wait(timeout=min(1.0, rem))
 
 
 class GenerationAbortedError(RuntimeError):
@@ -1272,6 +1321,16 @@ RAM_ROOT_DIR = setup_colab_ramdisk()
 
 # 如果挂载了 Google Drive，优先将模型持久化保存在云盘 EasyColab_Models（并自动兼容读取历史 Aevix_Models / MiniMax_H3_Models 目录）
 def _is_drive_mounted_live() -> bool:
+    if os.path.exists("/proc/mounts"):
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as mf:
+                for ln in mf:
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1] in ("/content/drive/MyDrive", "/content/drive"):
+                        return True
+            return False
+        except Exception:
+            pass
     if not os.path.isdir("/content/drive/MyDrive"):
         return False
     if os.path.exists("/content"):
@@ -1286,7 +1345,7 @@ DRIVE_MOUNTED = _is_drive_mounted_live()
 _RCLONE_DRIVE_PROBE_CACHE: Dict[str, Any] = {"mtime": -1.0, "ts": 0.0, "ok": False}
 
 
-def _has_rclone_drive_remote() -> bool:
+def _has_rclone_drive_remote(allow_probe: bool = True) -> bool:
     rc_path = os.path.expanduser("~/.config/rclone/rclone.conf")
     if not os.path.exists(rc_path) or not shutil.which("rclone"):
         return False
@@ -1305,6 +1364,10 @@ def _has_rclone_drive_remote() -> bool:
             and (_RCLONE_DRIVE_PROBE_CACHE["ok"] or (now - _RCLONE_DRIVE_PROBE_CACHE["ts"]) < 120.0)
         ):
             return bool(_RCLONE_DRIVE_PROBE_CACHE["ok"])
+        if not allow_probe:
+            if _RCLONE_DRIVE_PROBE_CACHE["mtime"] == st_mtime and _RCLONE_DRIVE_PROBE_CACHE["ts"] > 0:
+                return bool(_RCLONE_DRIVE_PROBE_CACHE["ok"])
+            return True
         probe = subprocess.run(
             ["rclone", "about", "easycolab_gdrive:", "--json"],
             capture_output=True,
@@ -1334,9 +1397,9 @@ COMFYUI_STATE: Dict[str, Any] = {
     "local_port": COMFY_BACKEND,
     "queue_running": 0,
     "queue_pending": 0,
-    "persistence_mode": "drive_symlink" if DRIVE_MOUNTED else ("rclone_drive_sync" if _has_rclone_drive_remote() else "local_only"),
-    "persistence_label": "Google Drive 实时软链挂载" if DRIVE_MOUNTED else ("Google Drive 云盘自动持久化" if _has_rclone_drive_remote() else "实例本地高速存储"),
-    "drive_persisted": bool(DRIVE_MOUNTED or _has_rclone_drive_remote()),
+    "persistence_mode": "drive_symlink" if DRIVE_MOUNTED else ("rclone_drive_sync" if _has_rclone_drive_remote(allow_probe=False) else "local_only"),
+    "persistence_label": "Google Drive 实时软链挂载" if DRIVE_MOUNTED else ("Google Drive 云盘自动持久化" if _has_rclone_drive_remote(allow_probe=False) else "实例本地高速存储"),
+    "drive_persisted": bool(DRIVE_MOUNTED or _has_rclone_drive_remote(allow_probe=False)),
     "custom_nodes_count": 0,
     "models_count": 0,
     "workflows_count": 0,
@@ -1526,6 +1589,11 @@ def _normalize_hf_repo_and_pattern(raw_repo: str, raw_pattern: str = "") -> Tupl
             pat = "/".join(tokens[2:])
         return repo_id, pat
     return s, pat
+
+
+def _normalize_hf_repo_id(raw_repo: str) -> str:
+    repo_clean, _ = _normalize_hf_repo_and_pattern(raw_repo)
+    return repo_clean
 
 
 def _load_persisted_custom_models():
@@ -2520,6 +2588,7 @@ os.makedirs(os.path.join(os.getcwd(), "models"), exist_ok=True)
 def _refresh_drive_mount_state() -> bool:
     """动态检测 Google Drive 真实挂载状态并实时更新模型与成片输出目录（支持运行中热挂载生效）"""
     global DRIVE_MOUNTED, MODEL_BASE_ROOT, DEFAULT_OUTPUT_DIR
+    was_mounted = DRIVE_MOUNTED
     mounted = _is_drive_mounted_live()
     if mounted != DRIVE_MOUNTED:
         DRIVE_MOUNTED = mounted
@@ -2540,6 +2609,13 @@ def _refresh_drive_mount_state() -> bool:
                 os.makedirs(MODEL_BASE_ROOT, exist_ok=True)
         except Exception:
             pass
+        if mounted and not was_mounted and "sync_local_models_to_drive_if_needed" in globals():
+            try:
+                import threading
+
+                threading.Thread(target=sync_local_models_to_drive_if_needed, daemon=True).start()
+            except Exception:
+                pass
     return DRIVE_MOUNTED
 
 
@@ -2548,9 +2624,20 @@ def _flush_drive_file(file_path: str) -> None:
     if not file_path or not os.path.exists(file_path):
         return
     try:
-        with open(file_path, "rb+") as f:
-            os.fsync(f.fileno())
+        file_size = os.path.getsize(file_path)
     except Exception:
+        file_size = 0
+    if file_size <= 256 * 1024 * 1024:
+        try:
+            with open(file_path, "rb+") as f:
+                os.fsync(f.fileno())
+        except Exception:
+            try:
+                with open(file_path, "rb") as f:
+                    os.fsync(f.fileno())
+            except Exception:
+                pass
+    else:
         try:
             with open(file_path, "rb") as f:
                 os.fsync(f.fileno())
@@ -2622,14 +2709,17 @@ def fast_parallel_hf_download(
     dest_dir: str,
     hf_token: str = "",
     num_connections: int = 8,
+    dest_filename: Optional[str] = None,
 ) -> str:
     """
     使用 8 路并发 HTTP Range 连接直接从 HuggingFace CDN 下载大权重文件至内存盘/本地盘，
     规避单连接 ~60MB/s 限速，在 Colab 上可达 400~700 MB/s。
     """
     os.makedirs(dest_dir, exist_ok=True)
-    dest_path = os.path.join(dest_dir, filename)
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    target_rel = dest_filename or filename
+    dest_path = os.path.join(dest_dir, target_rel)
+    if not dest_dir.startswith("/content/drive/"):
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     temp_path = dest_path + ".part"
 
     url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
@@ -2639,6 +2729,7 @@ def fast_parallel_hf_download(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
+    stage_file: Optional[str] = None
     try:
         # Probe final CDN URL & Content-Length via Range: bytes=0-0
         probe_req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-0"})
@@ -2650,12 +2741,32 @@ def fast_parallel_hf_download(
             else:
                 total_size = int(resp.headers.get("Content-Length", 0))
 
-        # 若文件较小 (<32MB) 或未返回支持分片的大小，直接走 hf_hub_download
+        # 若文件较小 (<32MB) 或未返回支持分片的大小，直接走 hf_hub_download（云盘目标先落临时盘再直传，避免 FUSE 缓存竞争）
         if total_size < 32 * 1024 * 1024:
             from huggingface_hub import hf_hub_download
+            if dest_dir.startswith("/content/drive/") or dest_filename:
+                tmp_stage = "/tmp/.easycolab_hf_stage"
+                os.makedirs(tmp_stage, exist_ok=True)
+                small_dl = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=tmp_stage, token=token or None)
+                if dest_dir.startswith("/content/drive/"):
+                    _stream_file_to_drive_zero_cache(small_dl, dest_path)
+                    with contextlib.suppress(OSError):
+                        os.remove(small_dl)
+                    return dest_path
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.move(small_dl, dest_path)
+                return dest_path
             return hf_hub_download(repo_id=repo_id, filename=filename, local_dir=dest_dir, token=token or None)
 
-        with open(temp_path, "wb") as f:
+        write_target = temp_path
+        if dest_dir.startswith("/content/drive/"):
+            shm_free = _safe_shm_available_bytes(reserve_ram_gb=28.0)
+            stage_root = "/dev/shm/.easycolab_hf_stage" if shm_free > total_size + (2 * 1024 ** 3) else "/tmp/.easycolab_hf_stage"
+            os.makedirs(stage_root, exist_ok=True)
+            stage_file = os.path.join(stage_root, f"{uuid.uuid4().hex}_{os.path.basename(filename)}")
+            write_target = stage_file
+
+        with open(write_target, "wb") as f:
             f.truncate(total_size)
 
         downloaded_bytes = 0
@@ -2677,7 +2788,7 @@ def fast_parallel_hf_download(
                 cdn_url,
                 headers={"User-Agent": "EasyColab/2.0", "Range": f"bytes={start_b}-{end_b}"},
             )
-            with urllib.request.urlopen(chunk_req, timeout=60) as r, open(temp_path, "r+b") as wf:
+            with urllib.request.urlopen(chunk_req, timeout=60) as r, open(write_target, "r+b") as wf:
                 wf.seek(start_b)
                 while True:
                     buf = r.read(4 * 1024 * 1024)  # 4MB buffer
@@ -2706,7 +2817,13 @@ def fast_parallel_hf_download(
             for fut in as_completed(futures):
                 fut.result()
 
-        os.replace(temp_path, dest_path)
+        if stage_file:
+            _stream_file_to_drive_zero_cache(stage_file, dest_path)
+            with contextlib.suppress(OSError):
+                os.remove(stage_file)
+            stage_file = None
+        else:
+            os.replace(temp_path, dest_path)
         return dest_path
 
     except Exception as e:
@@ -2720,11 +2837,10 @@ def fast_parallel_hf_download(
                 f"下载受限仓库 {repo_id} 被拒绝 (HTTP 403 Gated Repo)：请先用浏览器打开 https://huggingface.co/{repo_id} 点击 Agree 同意协议后再试。"
             )
         print(f"ℹ️ 多线程分片直连回退至标准 HF 下载 ({e})...")
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except Exception:
-                pass
+        for cleanup_p in (temp_path, stage_file):
+            if cleanup_p and os.path.exists(cleanup_p):
+                with contextlib.suppress(Exception):
+                    os.remove(cleanup_p)
         from huggingface_hub import hf_hub_download
         return hf_hub_download(repo_id=repo_id, filename=filename, local_dir=dest_dir, token=token or None)
 
@@ -2916,7 +3032,7 @@ def _send_jupyter_ws_execute_heartbeat(sock: socket.socket, session_id: str) -> 
             "msg_id": uuid.uuid4().hex,
             "username": "easycolab",
             "session": session_id,
-            "date": datetime.utcnow().isoformat() + "Z",
+            "date": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "msg_type": "execute_request",
             "version": "5.3",
         },
@@ -3053,12 +3169,28 @@ def estimate_cu_burn_rate(gpu_name: str) -> float:
     return 1.50
 
 
+def _is_server_actively_busy() -> bool:
+    """判断服务端当前是否存在真实活跃任务（闲置运行的 ComfyUI 进程本身不视为活跃）"""
+    return bool(
+        MODEL_DOWNLOAD_STATE["is_downloading"]
+        or MODEL_DOWNLOAD_STATE["is_loading_vram"]
+        or GPU_LOCK.locked()
+        or _ACTIVE_API_STREAMS > 0
+        or COMFYUI_STATE["is_starting"]
+        or COMFYUI_STATE["is_downloading_weight"]
+        or COMFYUI_STATE.get("is_syncing_drive")
+        or bool(COMFYUI_STATE.get("installing_pack_id"))
+        or COMFYUI_STATE["queue_running"] > 0
+        or COMFYUI_STATE["queue_pending"] > 0
+    )
+
+
 def _idle_watchdog_loop():
     """借鉴 comfy-colab-kit 的 stopper.py：当超过设定闲置时间无任务时自动释放 Colab 虚拟机"""
-    global _STOP_JUPYTER_KEEPALIVE
+    global _STOP_JUPYTER_KEEPALIVE, _IDLE_AUTO_RELEASE_TRIGGERED
     while True:
         time.sleep(15)
-        # 检查客户端桥接层 (cmd_keepalive) 写入的保活时间戳文件
+        # 检查客户端桥接层写入的显式活跃时间戳文件（仅用户交互心跳写入，代理保活不写入）
         try:
             if os.path.exists("/tmp/.easycolab_client_hb"):
                 hb_mtime = os.path.getmtime("/tmp/.easycolab_client_hb")
@@ -3067,18 +3199,8 @@ def _idle_watchdog_loop():
         except Exception:
             pass
 
-        # 若正在下载、加载模型、生成视频/LLM推理或 ComfyUI 正在运行/安装/执行节点队列，持续刷新活跃时间并向本地 Jupyter 发送保活脉冲
-        if (
-            MODEL_DOWNLOAD_STATE["is_downloading"]
-            or MODEL_DOWNLOAD_STATE["is_loading_vram"]
-            or GPU_LOCK.locked()
-            or _ACTIVE_API_STREAMS > 0
-            or COMFYUI_STATE.get("is_running")
-            or COMFYUI_STATE["is_starting"]
-            or COMFYUI_STATE["is_downloading_weight"]
-            or COMFYUI_STATE["queue_running"] > 0
-            or COMFYUI_STATE["queue_pending"] > 0
-        ):
+        # 若正在下载、加载模型、生成视频/LLM推理或 ComfyUI 正在启动/安装/同步/执行节点队列，持续刷新活跃时间并向本地 Jupyter 发送保活脉冲
+        if _is_server_actively_busy():
             touch_activity()
             continue
 
@@ -3088,10 +3210,12 @@ def _idle_watchdog_loop():
 
         idle_sec = time.time() - LAST_ACTIVE_TIME
         if idle_sec >= IDLE_TIMEOUT_MINUTES * 60:
+            _IDLE_AUTO_RELEASE_TRIGGERED = True
             _STOP_JUPYTER_KEEPALIVE = True
             _JUPYTER_HB_WAKE_EVENT.set()
             print(f"🛑 [自动省额度看门狗] 已连续闲置 {IDLE_TIMEOUT_MINUTES} 分钟，正在自动释放 Colab 虚拟机...")
-            disconnect_colab_runtime()
+            release_res = disconnect_colab_runtime()
+            print(f"[自动省额度看门狗] {release_res}")
             break
         else:
             # 尚在用户设定的活跃保活窗口内，轻触本地 Jupyter 防止 Colab 提前强杀
@@ -3258,20 +3382,116 @@ _CACHED_DRIVE_METRICS: Dict[str, Any] = {
     "drive_free_gb": 0.0,
 }
 _CACHED_FILE_STATUS_MAP: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_FILE_STATUS_REFRESHING: set = set()
 _CACHED_LIVE_TELEMETRY: Dict[str, Any] = {}
 
 
+def _trigger_bg_file_status_refresh(target_id: str) -> None:
+    """在后台线程异步刷新权重状态，避免 FUSE 繁忙时阻塞 HTTP 状态轮询"""
+    with _TELEMETRY_LOCK:
+        if target_id in _FILE_STATUS_REFRESHING:
+            return
+        _FILE_STATUS_REFRESHING.add(target_id)
+
+    def _worker():
+        try:
+            fresh = check_model_files_status(target_id)
+            with _TELEMETRY_LOCK:
+                _CACHED_FILE_STATUS_MAP[target_id] = (time.time(), dict(fresh))
+        except Exception:
+            pass
+        finally:
+            with _TELEMETRY_LOCK:
+                _FILE_STATUS_REFRESHING.discard(target_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _fast_local_model_files_status(target_id: str) -> Dict[str, Any]:
+    """当冷缓存且正在加载大模型时，仅快速探测内存盘与本地 NVMe SSD，零 FUSE 阻塞"""
+    norm_id = _normalize_builtin_model_alias(target_id)
+    resolved_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
+    spec = MODEL_CATALOG[resolved_id]
+    req_files = spec["files"]
+    ram_dir, nvme_dir, drive_dir = _get_model_dirs(resolved_id)
+
+    files_info = []
+    downloaded_count = 0
+    total_size_gb = 0.0
+    ram_cached_count = 0
+
+    for fname, desc in req_files:
+        hit_p = None
+        local_cands = []
+        if ram_dir:
+            local_cands.append(os.path.join(ram_dir, fname))
+        local_cands.append(os.path.join(f"/dev/shm/EasyColab_Models/{resolved_id}", fname))
+        local_cands.append(os.path.join(nvme_dir, fname))
+        for p in local_cands:
+            if os.path.exists(p) and os.path.getsize(p) > 64 * 1024:
+                hit_p = p
+                break
+        if hit_p:
+            size_gb = round(os.path.getsize(hit_p) / (1024 ** 3), 2)
+            total_size_gb += size_gb
+            downloaded_count += 1
+            in_ram = hit_p.startswith("/dev/shm/")
+            if in_ram:
+                ram_cached_count += 1
+            files_info.append({
+                "name": fname,
+                "desc": desc + (" [RAM内存盘]" if in_ram else ""),
+                "exists": True,
+                "size_gb": size_gb,
+            })
+        else:
+            files_info.append({
+                "name": fname,
+                "desc": desc,
+                "exists": False,
+                "size_gb": 0.0,
+            })
+
+    return {
+        "selected_model_id": resolved_id,
+        "selected_model_name": spec["name"],
+        "selected_model_repo": spec["repo_id"],
+        "selected_model_modality": spec["modality"],
+        "files": files_info,
+        "downloaded_count": downloaded_count,
+        "total_count": len(req_files),
+        "all_downloaded": downloaded_count == len(req_files) and len(req_files) > 0,
+        "total_size_gb": round(total_size_gb, 2),
+        "drive_persisted": DRIVE_MOUNTED,
+        "ramdisk_enabled": ram_dir is not None,
+        "ram_cached_count": ram_cached_count,
+        "model_storage_path": ram_dir or nvme_dir or drive_dir,
+        "bf16_shards_count": downloaded_count if resolved_id == "minimax_h3" else 0,
+    }
+
+
 def _get_cached_model_files_status(target_id: str) -> Dict[str, Any]:
-    """对磁盘/云盘 FUSE 权重扫描做轻量缓存，避免高频状态轮询在视频生成期间阻塞 I/O"""
+    """对磁盘/云盘 FUSE 权重扫描做非阻塞 stale-while-revalidate 缓存，杜绝状态轮询超时"""
     now = time.time()
     ttl = 1.8 if MODEL_DOWNLOAD_STATE["is_downloading"] else 12.0
     with _TELEMETRY_LOCK:
         cached = _CACHED_FILE_STATUS_MAP.get(target_id)
-        if cached and (now - cached[0]) < ttl:
-            return dict(cached[1])
+        if cached:
+            is_fresh = (now - cached[0]) < ttl
+            snapshot = dict(cached[1])
+        else:
+            is_fresh = False
+            snapshot = None
+    if snapshot is not None:
+        if not is_fresh:
+            _trigger_bg_file_status_refresh(target_id)
+        return snapshot
+    if MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+        _trigger_bg_file_status_refresh(target_id)
+        return _fast_local_model_files_status(target_id)
     fresh = check_model_files_status(target_id)
     with _TELEMETRY_LOCK:
-        _CACHED_FILE_STATUS_MAP[target_id] = (now, dict(fresh))
+        _CACHED_FILE_STATUS_MAP[target_id] = (time.time(), dict(fresh))
     return fresh
 
 
@@ -3302,7 +3522,8 @@ def _get_storage_metrics_dict(refresh_drive: bool = False) -> Dict[str, Any]:
 
     now = time.time()
     _refresh_drive_mount_state()
-    if DRIVE_MOUNTED and (refresh_drive or (now - _CACHED_DRIVE_METRICS["ts"]) >= 15.0):
+    fg_busy = _is_foreground_drive_busy() if "_is_foreground_drive_busy" in globals() else False
+    if DRIVE_MOUNTED and (refresh_drive or ((not fg_busy or _CACHED_DRIVE_METRICS["ts"] <= 0.0) and (now - _CACHED_DRIVE_METRICS["ts"]) >= 30.0)):
         if os.path.exists("/content/drive/MyDrive"):
             try:
                 gu = shutil.disk_usage("/content/drive/MyDrive")
@@ -3371,6 +3592,15 @@ def _telemetry_sampler_loop():
     while True:
         try:
             _sample_live_hardware_telemetry_once()
+            if not _is_foreground_drive_busy():
+                sel_id = SELECTED_MODEL_ID
+                with _TELEMETRY_LOCK:
+                    entry = _CACHED_FILE_STATUS_MAP.get(sel_id)
+                    needs_refresh = (entry is None) or ((time.time() - entry[0]) >= 15.0)
+                if needs_refresh:
+                    _trigger_bg_file_status_refresh(sel_id)
+                if "_trigger_bg_comfyui_fs_refresh" in globals():
+                    _trigger_bg_comfyui_fs_refresh(force=False)
         except Exception:
             pass
         time.sleep(2.0)
@@ -3462,6 +3692,7 @@ def get_gpu_status_dict(model_id: Optional[str] = None) -> Dict[str, Any]:
         "session_cu_used": session_cu_used,
         "idle_timeout_minutes": IDLE_TIMEOUT_MINUTES,
         "idle_remaining_seconds": idle_remaining_seconds,
+        "idle_auto_release_triggered": bool(_IDLE_AUTO_RELEASE_TRIGGERED),
         "api_key_enabled": True,
         "api_key_configured": API_AUTH_KEY != INITIAL_API_KEY,
         "api_request_count": API_REQUEST_COUNT,
@@ -3476,7 +3707,7 @@ def get_gpu_status_dict(model_id: Optional[str] = None) -> Dict[str, Any]:
     ):
         base[k] = hw.get(k, 0.0)
     base.update(file_status)
-    if _has_rclone_drive_remote():
+    if _has_rclone_drive_remote(allow_probe=False):
         base["drive_persisted"] = True
     base["comfyui"] = get_comfyui_status_dict()
     return base
@@ -3545,48 +3776,294 @@ def build_structured_prompt(
 
 
 # ==============================================================================
-# 独立功能 1：多模型通用极速下载器 (8路并发 HTTP Range + 后台 Google Drive 备份)
+# 独立功能 1：多模型通用极速下载器 (8路并发 HTTP Range + 后台 Google Drive 零缓存备份)
 # ==============================================================================
+_DRIVE_UPLOAD_SEMAPHORE = threading.Semaphore(4)
+
+
+def _stream_file_to_drive_zero_cache(src_file: str, dst_file: str) -> None:
+    """将大模型分片以纯内存流式 (rclone copyto 128M 大块直传，不经过 VFS 磁盘缓存) 持久化到 Google Drive，杜绝堆积根分区 VFS 缓存"""
+    rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+    if (
+        dst_file.startswith("/content/drive/MyDrive/")
+        and shutil.which("rclone")
+        and os.path.exists(rc_conf)
+        and _has_rclone_drive_remote(allow_probe=False)
+    ):
+        rel_dst = os.path.relpath(dst_file, "/content/drive/MyDrive")
+        subprocess.run(
+            [
+                "rclone", "copyto", src_file, f"easycolab_gdrive:{rel_dst}",
+                "--config", rc_conf,
+                "--drive-chunk-size", "128M",
+                "--retries", "6",
+            ],
+            check=True,
+            timeout=900,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+
+    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+    if os.path.exists("/content"):
+        local_free = shutil.disk_usage("/content").free
+        if local_free < os.path.getsize(src_file) + 8 * (1024 ** 3):
+            raise RuntimeError(f"实例本地可用空间不足 ({local_free / (1024 ** 3):.1f} GB)")
+
+    tmp_dst = dst_file + ".syncing"
+    written = 0
+    t0 = time.time()
+    max_rate = 80 * 1024 * 1024
+    try:
+        with open(src_file, "rb") as rf, open(tmp_dst, "wb") as wf:
+            while True:
+                buf = rf.read(16 * 1024 * 1024)
+                if not buf:
+                    break
+                wf.write(buf)
+                written += len(buf)
+                expected = written / float(max_rate)
+                elapsed = time.time() - t0
+                if expected > elapsed:
+                    time.sleep(expected - elapsed)
+        os.replace(tmp_dst, dst_file)
+        _flush_drive_file(dst_file)
+    except Exception:
+        if os.path.exists(tmp_dst):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_dst)
+        raise
+
+
 def _async_backup_to_drive(src_file: str, dst_dir: str, fname: str):
-    """在后台线程中将内存盘/NVMe下载好的权重同步到 Google Drive，不阻塞用户加载模型"""
+    """在后台线程中串行限速将内存盘/NVMe下载好的权重同步到 Google Drive，不阻塞用户加载模型且零根盘膨胀"""
     if not _refresh_drive_mount_state():
         return
     try:
-        dst_file = os.path.join(dst_dir, fname)
-        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-        if os.path.exists(dst_file) and os.path.getsize(dst_file) == os.path.getsize(src_file):
-            return
-        tmp_dst = dst_file + ".syncing"
-        with open(src_file, "rb") as rf, open(tmp_dst, "wb") as wf:
-            shutil.copyfileobj(rf, wf, length=32 * 1024 * 1024)
-        os.replace(tmp_dst, dst_file)
-        _flush_drive_file(dst_file)
-        print(f"[后台云盘同步完成] {fname} 已持久化保存至 Google Drive")
+        _wait_for_foreground_drive_idle(180.0)
+        with _DRIVE_UPLOAD_SEMAPHORE:
+            _wait_for_foreground_drive_idle(180.0)
+            dst_file = os.path.join(dst_dir, fname)
+            if os.path.exists(dst_file) and os.path.getsize(dst_file) == os.path.getsize(src_file):
+                return
+            _stream_file_to_drive_zero_cache(src_file, dst_file)
+            print(f"[后台云盘同步完成] {fname} 已持久化保存至 Google Drive")
     except Exception as e:
         print(f"[后台云盘同步跳过] {fname}: {e}")
 
 
-def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = "") -> Tuple[bool, str]:
+_DRIVE_BG_SYNC_LOCK = threading.Lock()
+
+
+def sync_local_models_to_drive_if_needed() -> Dict[str, Any]:
+    """检测运行中实例在内存盘或本地 NVMe 磁盘已下载的模型权重，若 Google Drive 已挂载且空间充足则后台同步持久化"""
+    if not _refresh_drive_mount_state():
+        return {"ok": False, "synced_candidates": 0, "message": "Google Drive 尚未挂载"}
+    if not os.path.isdir("/content/drive/MyDrive"):
+        return {"ok": False, "synced_candidates": 0, "message": "Google Drive 目录不可访问"}
+
+    raw_tasks: List[Tuple[float, int, str, str, str]] = []
+    seen_targets = set()
+    for mid, spec in list(MODEL_CATALOG.items()):
+        repo_sub = str(spec.get("repo_id") or "")
+        if not repo_sub:
+            continue
+        drive_dir = os.path.join(MODEL_BASE_ROOT, repo_sub)
+        nvme_dir = os.path.join(os.getcwd(), "models", repo_sub)
+        ram_dir = f"/dev/shm/EasyColab_Models/{mid}"
+        for fname, _ in spec.get("files") or []:
+            dst_file = os.path.abspath(os.path.join(drive_dir, fname))
+            if dst_file in seen_targets:
+                continue
+            src_hit = None
+            for cand in (os.path.join(ram_dir, fname), os.path.join(nvme_dir, fname)):
+                if os.path.exists(cand) and not os.path.islink(cand) and os.path.getsize(cand) > 64 * 1024:
+                    src_hit = cand
+                    break
+            if not src_hit:
+                continue
+            src_sz = os.path.getsize(src_hit)
+            if os.path.exists(dst_file) and os.path.getsize(dst_file) == src_sz:
+                continue
+            seen_targets.add(dst_file)
+            raw_tasks.append((float(spec.get("approx_size_gb") or 999.0), src_sz, src_hit, drive_dir, fname))
+
+    raw_tasks.sort(key=lambda item: (item[0], item[1]))
+    tasks: List[Tuple[str, str, str, int]] = [(sp, ddir, fn, sz) for _, sz, sp, ddir, fn in raw_tasks]
+
+    if not tasks:
+        return {"ok": True, "synced_candidates": 0, "message": "Google Drive 已是最新，无需补同步权重"}
+
+    missing_bytes = sum(sz for _, _, _, sz in tasks)
+    try:
+        drive_free = shutil.disk_usage("/content/drive/MyDrive").free
+    except Exception:
+        drive_free = 0
+    if drive_free < missing_bytes + int(2.0 * (1024 ** 3)):
+        need_gb = missing_bytes / (1024 ** 3)
+        free_gb = drive_free / (1024 ** 3)
+        msg = f"ℹ️ Google Drive 剩余空间 ({free_gb:.1f} GB) 不足以备份本地已下载权重 ({need_gb:.1f} GB)，保留在实例高速磁盘"
+        print(msg)
+        return {"ok": False, "synced_candidates": len(tasks), "message": msg}
+
+    if not _DRIVE_BG_SYNC_LOCK.acquire(blocking=False):
+        return {"ok": True, "synced_candidates": len(tasks), "message": "Google Drive 后台权重同步正在进行中..."}
+
+    def _bg_worker():
+        try:
+            _wait_for_foreground_drive_idle(180.0)
+            print(f"[后台云盘同步] 检测到 {len(tasks)} 个本地模型分片，正在 4 并发高速备份至 Google Drive...")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_async_backup_to_drive, sp, ddir, fn) for sp, ddir, fn, _ in tasks]
+                for fut in as_completed(futs):
+                    fut.result()
+            with _TELEMETRY_LOCK:
+                _CACHED_FILE_STATUS_MAP.clear()
+            print("[后台云盘同步] 全部本地已下载模型权重已持久化到 Google Drive！")
+        finally:
+            _DRIVE_BG_SYNC_LOCK.release()
+
+    threading.Thread(target=_bg_worker, daemon=True).start()
+    return {
+        "ok": True,
+        "synced_candidates": len(tasks),
+        "message": f"已在后台启动同步 {len(tasks)} 个本地模型分片至 Google Drive",
+    }
+
+
+if DRIVE_MOUNTED:
+    threading.Thread(target=sync_local_models_to_drive_if_needed, daemon=True).start()
+
+
+def _mirror_lightweight_configs_to_drive(src_dir: str, drive_dir: str) -> None:
+    """将模型轻量配置 (json/txt/py/tokenizer，<=32MB) 异步备份至 Google Drive，避免下次开机重连 HF"""
+    if not src_dir or not drive_dir or os.path.abspath(src_dir) == os.path.abspath(drive_dir):
+        return
+    if not _refresh_drive_mount_state() or not os.path.isdir(src_dir):
+        return
+    weight_exts = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".ckpt", ".onnx")
+
+    def _copy_worker():
+        try:
+            _wait_for_foreground_drive_idle(120.0)
+            for root_d, dirs, files in os.walk(src_dir):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+                rel_r = os.path.relpath(root_d, src_dir)
+                for fn in files:
+                    if fn.startswith(".") or fn.lower().endswith(weight_exts):
+                        continue
+                    sp = os.path.join(root_d, fn)
+                    if os.path.islink(sp) or not os.path.isfile(sp) or os.path.getsize(sp) > 32 * 1024 * 1024:
+                        continue
+                    dp_dir = drive_dir if rel_r == "." else os.path.join(drive_dir, rel_r)
+                    dp = os.path.join(dp_dir, fn)
+                    try:
+                        if os.path.isfile(dp) and os.path.getsize(dp) == os.path.getsize(sp):
+                            continue
+                        os.makedirs(dp_dir, exist_ok=True)
+                        tmp_dp = dp + ".syncing"
+                        shutil.copy2(sp, tmp_dp)
+                        os.replace(tmp_dp, dp)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_copy_worker, daemon=True).start()
+
+
+def _ensure_diffsynth_subconfig_cached(
+    model_cls: Any,
+    model_id: str,
+    repo_id: str,
+    sub_pattern: str,
+) -> Any:
+    """优先从本地 NVMe 或 Google Drive 恢复 DiffSynth processor/tokenizer，命中则 0 外网请求"""
+    sub_clean = sub_pattern.strip("/")
+    _, nvme_dir, drive_dir = _get_model_dirs(model_id)
+    local_sub = os.path.join(nvme_dir, sub_clean)
+    drive_sub = os.path.join(drive_dir, sub_clean)
+    marker_name = ".easycolab_subcfg_ready"
+
+    def _sub_ready(d: str) -> bool:
+        if not os.path.isdir(d):
+            return False
+        if os.path.isfile(os.path.join(d, marker_name)):
+            return True
+        return any(
+            fn in ("tokenizer_config.json", "preprocessor_config.json", "tokenizer.json", "vocab.json", "config.json")
+            for fn in os.listdir(d)
+        )
+
+    if not _sub_ready(local_sub) and _refresh_drive_mount_state() and _sub_ready(drive_sub):
+        try:
+            shutil.copytree(drive_sub, local_sub, dirs_exist_ok=True)
+            with open(os.path.join(local_sub, marker_name), "w", encoding="utf-8") as mf:
+                mf.write("1")
+        except Exception:
+            pass
+
+    if _sub_ready(local_sub):
+        if _refresh_drive_mount_state() and not _sub_ready(drive_sub):
+            _mirror_lightweight_configs_to_drive(local_sub, drive_sub)
+        return model_cls(path=local_sub)
+
+    cfg = model_cls(
+        model_id=repo_id,
+        origin_file_pattern=sub_pattern,
+        download_source="huggingface",
+    )
+    cfg.download_if_necessary()
+    resolved = getattr(cfg, "path", None)
+    try:
+        copied = False
+        if isinstance(resolved, str) and os.path.isdir(resolved):
+            shutil.copytree(resolved, local_sub, dirs_exist_ok=True)
+            copied = True
+        elif isinstance(resolved, (list, tuple)) and resolved:
+            os.makedirs(local_sub, exist_ok=True)
+            for fp in resolved:
+                if isinstance(fp, str) and os.path.isfile(fp):
+                    shutil.copy2(fp, os.path.join(local_sub, os.path.basename(fp)))
+                    copied = True
+        if copied and _sub_ready(local_sub):
+            with open(os.path.join(local_sub, marker_name), "w", encoding="utf-8") as mf:
+                mf.write("1")
+            if _refresh_drive_mount_state():
+                _mirror_lightweight_configs_to_drive(local_sub, drive_sub)
+            return model_cls(path=local_sub)
+    except Exception:
+        pass
+    return cfg
+
+
+def download_model_weights_core(
+    model_id: Optional[str] = None,
+    hf_token: str = "",
+    _preclaimed: bool = False,
+) -> Tuple[bool, str]:
     global SELECTED_MODEL_ID
     touch_activity()
     _refresh_drive_mount_state()
-    if MODEL_DOWNLOAD_STATE["is_downloading"]:
-        return False, "模型正在下载中，请稍候..."
-
-    norm_id = _normalize_builtin_model_alias(model_id)
-    target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-    SELECTED_MODEL_ID = target_id
-    spec = MODEL_CATALOG[target_id]
-    repo_id = spec["repo_id"]
-    req_files = spec["files"]
-
-    MODEL_DOWNLOAD_STATE["is_downloading"] = True
-    MODEL_DOWNLOAD_STATE["progress"] = 0.02
-    MODEL_DOWNLOAD_STATE["message"] = f"正在为 {spec['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
-    with CONSOLE_LOCK:
-        ACTIVE_TQDM_BARS.clear()
+    with _MODEL_TASK_DISPATCH_LOCK:
+        if not _preclaimed:
+            if MODEL_DOWNLOAD_STATE["is_downloading"]:
+                return False, "模型正在下载中，请稍候..."
+            MODEL_DOWNLOAD_STATE["is_downloading"] = True
 
     try:
+        norm_id = _normalize_builtin_model_alias(model_id)
+        target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
+        SELECTED_MODEL_ID = target_id
+        spec = MODEL_CATALOG[target_id]
+        repo_id = spec["repo_id"]
+        req_files = spec["files"]
+
+        MODEL_DOWNLOAD_STATE["progress"] = 0.02
+        MODEL_DOWNLOAD_STATE["message"] = f"正在为 {spec['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
+        with CONSOLE_LOCK:
+            ACTIVE_TQDM_BARS.clear()
         if hf_token and hf_token.strip():
             os.environ["HF_TOKEN"] = hf_token.strip()
             from huggingface_hub import login
@@ -3613,7 +4090,19 @@ def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = 
             except Exception:
                 drive_has_space = False
 
-        primary_dl_dir = ram_dir if ram_dir else (drive_dir if (DRIVE_MOUNTED and drive_has_space) else nvme_dir)
+        os.makedirs(nvme_dir, exist_ok=True)
+        try:
+            nvme_free_gb = shutil.disk_usage(nvme_dir).free / (1024 ** 3)
+        except Exception:
+            nvme_free_gb = 0.0
+        if ram_dir:
+            primary_dl_dir = ram_dir
+        elif nvme_free_gb >= missing_approx_gb + 18.0:
+            primary_dl_dir = nvme_dir
+        elif DRIVE_MOUNTED and drive_has_space:
+            primary_dl_dir = drive_dir
+        else:
+            primary_dl_dir = nvme_dir
         os.makedirs(primary_dl_dir, exist_ok=True)
         total_files = len(req_files)
 
@@ -3637,6 +4126,12 @@ def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = 
                 size_gb = os.path.getsize(existing) / (1024 ** 3)
                 MODEL_DOWNLOAD_STATE["message"] = f"[{idx+1}/{total_files}] {fname} 已就绪 ({size_gb:.2f} GB)，跳过下载"
                 print(MODEL_DOWNLOAD_STATE["message"])
+                if DRIVE_MOUNTED and drive_has_space and not os.path.abspath(existing).startswith("/content/drive/"):
+                    threading.Thread(
+                        target=_async_backup_to_drive,
+                        args=(existing, drive_dir, fname),
+                        daemon=True,
+                    ).start()
                 continue
 
             MODEL_DOWNLOAD_STATE["message"] = f"[{idx+1}/{total_files}] 正在 8 线程并发下载 {fname} ({desc})..."
@@ -3666,12 +4161,9 @@ def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = 
 
             if pipeline_arch == "minimax_h3":
                 from diffsynth.pipelines.minimax_h3_audio_video import ModelConfig
-                proc_cfg = ModelConfig(
-                    model_id=repo_id or "MiniMaxAI/MiniMax-H3",
-                    origin_file_pattern="FL2VA/processor/",
-                    download_source="huggingface",
+                _ensure_diffsynth_subconfig_cached(
+                    ModelConfig, target_id, repo_id or "MiniMaxAI/MiniMax-H3", "FL2VA/processor/"
                 )
-                proc_cfg.download_if_necessary()
             elif pipeline_arch in ("qwen38_27b", "transformers", "diffusers_image"):
                 snapshot_download(
                     repo_id=repo_id,
@@ -3679,22 +4171,18 @@ def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = 
                     ignore_patterns=["*.safetensors", "*.bin", "*.pth", "*.gguf", "*.pt"],
                     token=(hf_token or os.environ.get("HF_TOKEN") or "").strip() or None,
                 )
+                if DRIVE_MOUNTED and os.path.abspath(primary_dl_dir) != os.path.abspath(drive_dir):
+                    _mirror_lightweight_configs_to_drive(primary_dl_dir, drive_dir)
             elif pipeline_arch == "qwen_image_21":
                 from diffsynth.pipelines.qwen_image_21 import ModelConfig
-                proc_cfg = ModelConfig(
-                    model_id=repo_id or "Qwen/Qwen-Image-2.1",
-                    origin_file_pattern="processor/",
-                    download_source="huggingface",
+                _ensure_diffsynth_subconfig_cached(
+                    ModelConfig, target_id, repo_id or "Qwen/Qwen-Image-2.1", "processor/"
                 )
-                proc_cfg.download_if_necessary()
             elif pipeline_arch == "z_image_turbo":
                 from diffsynth.pipelines.z_image import ModelConfig
-                tok_cfg = ModelConfig(
-                    model_id=repo_id or "Tongyi-MAI/Z-Image-Turbo",
-                    origin_file_pattern="tokenizer/",
-                    download_source="huggingface",
+                _ensure_diffsynth_subconfig_cached(
+                    ModelConfig, target_id, repo_id or "Tongyi-MAI/Z-Image-Turbo", "tokenizer/"
                 )
-                tok_cfg.download_if_necessary()
             elif pipeline_arch == "minimax_h3_image":
                 MODEL_DOWNLOAD_STATE["message"] = "正在同步 MiniMax-H3-Image 模块化配置与 Diffusers>=0.43 运行时..."
                 ensure_minimax_h3_image_dependencies()
@@ -3850,7 +4338,8 @@ def prepare_minimax_h3_image_assembled_dir(
 
     if stage_nvme_if_low_ram:
         resolved_paths = _stage_model_files_to_local_nvme(
-            target_id, resolved_paths, req_rel_names, "MiniMax-H3-Image 模块化权重"
+            target_id, resolved_paths, req_rel_names, "MiniMax-H3-Image 模块化权重",
+            prog_start=0.34, prog_end=0.54,
         )
 
     for rel_fn, src_path in zip(req_rel_names, resolved_paths):
@@ -3869,6 +4358,275 @@ def prepare_minimax_h3_image_assembled_dir(
     return assembled_dir
 
 
+def _atomic_relink_assembled(assembled_dir: str, rel_names: List[str], src_paths: List[str]) -> None:
+    """原子更新本地组装目录符号链接（先建临时软链再 os.replace，避免任何时刻目标链接消失）"""
+    for rel_fn, src_path in zip(rel_names, src_paths):
+        dst_link = os.path.join(assembled_dir, rel_fn)
+        os.makedirs(os.path.dirname(dst_link), exist_ok=True)
+        abs_src = os.path.abspath(src_path)
+        if os.path.islink(dst_link) and os.path.abspath(os.path.realpath(dst_link)) == abs_src and os.path.exists(dst_link):
+            continue
+        tmp_link = f"{dst_link}.lnk.{os.getpid()}.{threading.get_ident()}"
+        with contextlib.suppress(OSError):
+            if os.path.lexists(tmp_link):
+                os.unlink(tmp_link)
+        os.symlink(abs_src, tmp_link)
+        os.replace(tmp_link, dst_link)
+
+
+def _prepare_minimax_h3_image_staged_ctx(
+    target_id: str,
+    repo_id: str,
+    hf_token: str = "",
+) -> Dict[str, Any]:
+    """Phase 1 (在 GPU_LOCK 之外): 升级依赖、同步配置、预热 Wave 1 (32B 编码器) 并判定 Wave 2 (DiT+VAE) 并行预热策略"""
+    MODEL_DOWNLOAD_STATE["progress"] = 0.16
+    MODEL_DOWNLOAD_STATE["message"] = "正在校验 MiniMax-H3-Image 模块化依赖与配置文件..."
+    ComponentsManager, ModularPipeline = ensure_minimax_h3_image_dependencies()
+    _trim_linux_cpu_heap()
+
+    assembled_dir = prepare_minimax_h3_image_assembled_dir(
+        target_id=target_id,
+        repo_id=repo_id,
+        hf_token=hf_token,
+        link_weights=False,
+    )
+    spec = MODEL_CATALOG.get(target_id, MODEL_CATALOG["minimax_h3_image"])
+    all_rel_names = [fn for fn, _ in spec["files"]]
+    te_rel_names = [fn for fn in all_rel_names if fn.startswith("text_encoder/")]
+    wave2_rel_names = [fn for fn in all_rel_names if not fn.startswith("text_encoder/")]
+
+    te_raw_paths: List[str] = []
+    for fn in te_rel_names:
+        found = _find_existing_model_file(target_id, fn)
+        if not found:
+            raise RuntimeError(f"未找到必需权重分片 {fn}，请先点击「下载权重」。")
+        te_raw_paths.append(found)
+
+    wave2_raw_paths: List[str] = []
+    for fn in wave2_rel_names:
+        found = _find_existing_model_file(target_id, fn)
+        if not found:
+            raise RuntimeError(f"未找到必需权重分片 {fn}，请先点击「下载权重」。")
+        wave2_raw_paths.append(found)
+
+    # Wave 1: 优先将 32B text_encoder 批量高速拉取至本地 NVMe
+    te_staged_paths = _stage_model_files_to_local_nvme(
+        target_id,
+        te_raw_paths,
+        te_rel_names,
+        "MiniMax-H3-Image 32B 编码器 (Wave 1)",
+        prog_start=0.18,
+        prog_end=0.40,
+    )
+    _atomic_relink_assembled(assembled_dir, te_rel_names, te_staged_paths)
+    _atomic_relink_assembled(assembled_dir, wave2_rel_names, wave2_raw_paths)
+
+    _, nvme_dir, _ = _get_model_dirs(target_id)
+    os.makedirs(nvme_dir, exist_ok=True)
+    wave2_drive_bytes = 0
+    for src_p, rel_fn in zip(wave2_raw_paths, wave2_rel_names):
+        if src_p.startswith("/content/drive/") and os.path.isfile(src_p):
+            dst_p = os.path.join(nvme_dir, rel_fn)
+            sz = os.path.getsize(src_p)
+            if not (os.path.isfile(dst_p) and os.path.getsize(dst_p) == sz):
+                wave2_drive_bytes += sz
+
+    free_nvme_now = shutil.disk_usage(nvme_dir).free
+    can_overlap_wave2 = wave2_drive_bytes > 0 and (free_nvme_now > wave2_drive_bytes + (16 * 1024 ** 3))
+    if wave2_drive_bytes > 0 and not can_overlap_wave2:
+        reclaimed = _reclaim_local_cache_space(
+            (wave2_drive_bytes + (16 * 1024 ** 3)) - free_nvme_now,
+            target_id,
+            tier="nvme",
+        )
+        if reclaimed > 0:
+            free_nvme_now = shutil.disk_usage(nvme_dir).free
+            can_overlap_wave2 = free_nvme_now > wave2_drive_bytes + (16 * 1024 ** 3)
+
+    return {
+        "ComponentsManager": ComponentsManager,
+        "ModularPipeline": ModularPipeline,
+        "assembled_dir": assembled_dir,
+        "te_rel_names": te_rel_names,
+        "te_raw_paths": te_raw_paths,
+        "te_staged_paths": te_staged_paths,
+        "wave2_rel_names": wave2_rel_names,
+        "wave2_raw_paths": wave2_raw_paths,
+        "wave2_drive_bytes": wave2_drive_bytes,
+        "can_overlap_wave2": can_overlap_wave2,
+    }
+
+
+def _finish_minimax_h3_image_pipeline_locked(
+    ctx: Dict[str, Any],
+    target_id: str,
+    spec: Dict[str, Any],
+    total_vram_gb: float,
+) -> Tuple[Any, str]:
+    """Phase 2 (在 GPU_LOCK 内): 边装载 Wave 1 编码器边后台拉取 Wave 2 DiT+VAE，实现零闲置重叠加速"""
+    ComponentsManager = ctx["ComponentsManager"]
+    ModularPipeline = ctx["ModularPipeline"]
+    assembled_dir = ctx["assembled_dir"]
+    te_rel_names = ctx["te_rel_names"]
+    te_staged_paths = ctx["te_staged_paths"]
+    wave2_rel_names = ctx["wave2_rel_names"]
+    wave2_raw_paths = ctx["wave2_raw_paths"]
+    wave2_drive_bytes = int(ctx["wave2_drive_bytes"])
+    can_overlap_wave2 = bool(ctx["can_overlap_wave2"])
+
+    total_ram_gb, avail_ram_gb = _get_system_ram_gb()
+    wave2_pool: Optional[ThreadPoolExecutor] = None
+    wave2_fut = None
+    if can_overlap_wave2:
+        wave2_pool = ThreadPoolExecutor(max_workers=1)
+        wave2_fut = wave2_pool.submit(
+            _stage_model_files_to_local_nvme,
+            target_id,
+            wave2_raw_paths,
+            wave2_rel_names,
+            "MiniMax-H3-Image 33B DiT + VAE (Wave 2)",
+            None,
+            None,
+        )
+
+    def _finalize_wave2(allow_reclaim_wave1: bool) -> None:
+        if wave2_fut is not None:
+            MODEL_DOWNLOAD_STATE["progress"] = 0.66
+            MODEL_DOWNLOAD_STATE["message"] = "正在同步 33B DiT 与 4K VAE 并行缓存并更新组装软链..."
+            staged_w2 = wave2_fut.result()
+            _atomic_relink_assembled(assembled_dir, wave2_rel_names, staged_w2)
+            return
+        if wave2_drive_bytes > 0:
+            if allow_reclaim_wave1 and _refresh_drive_mount_state():
+                models_root_abs = os.path.abspath(os.path.join(os.getcwd(), "models"))
+                for rel_fn, lp in zip(te_rel_names, te_staged_paths):
+                    abs_lp = os.path.abspath(lp)
+                    if not abs_lp.startswith(models_root_abs) or abs_lp.startswith("/content/drive/"):
+                        continue
+                    if not os.path.isfile(abs_lp):
+                        continue
+                    lp_sz = os.path.getsize(abs_lp)
+                    # 严格核对云盘存在同尺寸备份副本后才释放本地 Wave 1 NVMe 副本
+                    drive_cands = [
+                        os.path.join(MODEL_BASE_ROOT, "MiniMaxAI/MiniMax-H3-Image", rel_fn),
+                        os.path.join(MODEL_BASE_ROOT, "MiniMaxAI/MiniMax-H3", f"FL2VA/{rel_fn}"),
+                    ]
+                    if any(os.path.isfile(dc) and os.path.getsize(dc) == lp_sz for dc in drive_cands):
+                        with contextlib.suppress(OSError):
+                            os.remove(abs_lp)
+            staged_w2 = _stage_model_files_to_local_nvme(
+                target_id,
+                wave2_raw_paths,
+                wave2_rel_names,
+                "MiniMax-H3-Image 33B DiT + VAE (Wave 2)",
+                prog_start=0.58,
+                prog_end=0.72,
+            )
+            _atomic_relink_assembled(assembled_dir, wave2_rel_names, staged_w2)
+
+    try:
+        if total_vram_gb >= 65.0 and avail_ram_gb >= 132.0:
+            manager = ComponentsManager()
+            manager.enable_auto_cpu_offload(device="cuda")
+            pipe = ModularPipeline.from_pretrained(assembled_dir, components_manager=manager)
+            MODEL_DOWNLOAD_STATE["progress"] = 0.44
+            MODEL_DOWNLOAD_STATE["message"] = (
+                "正在装载调度器与 32B 视觉编码器至内存热备池（后台并行拉取 33B DiT）..."
+                if wave2_fut is not None
+                else f"正在装载 MiniMax-H3-Image 32B 编码器至 {total_ram_gb:.0f}GB 内存热备池..."
+            )
+            pipe.load_components(names=["scheduler", "tokenizer", "processor"])
+            pipe.load_components(names="text_encoder", dtype=torch.bfloat16)
+            _trim_linux_cpu_heap()
+
+            _finalize_wave2(allow_reclaim_wave1=True)
+            MODEL_DOWNLOAD_STATE["progress"] = 0.74
+            MODEL_DOWNLOAD_STATE["message"] = (
+                f"正在通过 ComponentsManager 装载 33B DiT 与 4K VAE 至 {total_ram_gb:.0f}GB 内存热备池..."
+            )
+            pipe.load_components(names=["transformer", "vae"], dtype=torch.bfloat16)
+            vae_mod = getattr(pipe, "vae", None)
+            if vae_mod is not None and total_vram_gb < 88.0 and hasattr(vae_mod, "enable_tiling"):
+                vae_mod.enable_tiling()
+            mode_label = f"{spec['name']} · BF16 原生 · ComponentsManager 内存热备"
+            print(
+                f"⚡ [MiniMax-H3-Image] 已启用官方 ComponentsManager 自动显存/内存热备轮换 "
+                f"(VRAM {total_vram_gb:.1f}GB / 可用 RAM {avail_ram_gb:.1f}GB)"
+            )
+            return pipe, mode_label
+
+        # 回退分支：中等显存 (<65GB) 或标准主机内存 (<132GB) 分组件顺序装载 + Group Offloading
+        from diffusers.hooks import apply_group_offloading
+
+        use_disk_offload = avail_ram_gb < 132.0
+        offload_root = os.path.join(os.getcwd(), "models", "_offload_cache", target_id)
+        if use_disk_offload:
+            os.makedirs(offload_root, exist_ok=True)
+
+        pipe = ModularPipeline.from_pretrained(assembled_dir)
+        MODEL_DOWNLOAD_STATE["progress"] = 0.42
+        MODEL_DOWNLOAD_STATE["message"] = "正在加载 MiniMax-H3-Image 调度器与多模态 Processor..."
+        pipe.load_components(names=["scheduler", "tokenizer", "processor"])
+
+        MODEL_DOWNLOAD_STATE["progress"] = 0.50
+        MODEL_DOWNLOAD_STATE["message"] = "正在分层装载 32B 视觉文本编码器 (1/3)..."
+        pipe.load_components(names="text_encoder", dtype=torch.bfloat16)
+        te_disk = os.path.join(offload_root, "text_encoder") if use_disk_offload else None
+        if te_disk:
+            os.makedirs(te_disk, exist_ok=True)
+        apply_group_offloading(
+            pipe.text_encoder,
+            onload_device=torch.device("cuda"),
+            offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+            use_stream=not use_disk_offload,
+            low_cpu_mem_usage=True,
+            offload_to_disk_path=te_disk,
+        )
+        _trim_linux_cpu_heap()
+
+        _finalize_wave2(allow_reclaim_wave1=not use_disk_offload)
+        MODEL_DOWNLOAD_STATE["progress"] = 0.74
+        MODEL_DOWNLOAD_STATE["message"] = "正在分层装载 33B 图像 DiT 主干 (2/3)..."
+        pipe.load_components(names="transformer", dtype=torch.bfloat16)
+        dit_disk = os.path.join(offload_root, "transformer") if use_disk_offload else None
+        if dit_disk:
+            os.makedirs(dit_disk, exist_ok=True)
+        apply_group_offloading(
+            pipe.transformer,
+            onload_device=torch.device("cuda"),
+            offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+            use_stream=not use_disk_offload,
+            low_cpu_mem_usage=True,
+            offload_to_disk_path=dit_disk,
+        )
+        _trim_linux_cpu_heap()
+
+        MODEL_DOWNLOAD_STATE["progress"] = 0.88
+        MODEL_DOWNLOAD_STATE["message"] = "正在装载 4K 16MP 图像 VAE 并开启分块解码保护 (3/3)..."
+        pipe.load_components(names="vae", dtype=torch.bfloat16)
+        if hasattr(pipe.vae, "enable_tiling"):
+            pipe.vae.enable_tiling()
+        apply_group_offloading(
+            pipe.vae,
+            onload_device=torch.device("cuda"),
+            offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+            use_stream=False,
+        )
+        _trim_linux_cpu_heap()
+        tag_suffix = "NVMe 分层卸载" if use_disk_offload else "分层流式卸载"
+        return pipe, f"{spec['name']} · BF16 · {tag_suffix}"
+    finally:
+        if wave2_fut is not None:
+            with contextlib.suppress(Exception):
+                wave2_fut.result()
+        if wave2_pool is not None:
+            wave2_pool.shutdown(wait=True)
+
+
 def load_minimax_h3_image_pipeline(
     target_id: str,
     spec: Dict[str, Any],
@@ -3876,117 +4634,20 @@ def load_minimax_h3_image_pipeline(
     free_before_gb: float,
     hf_token: str = "",
 ) -> Tuple[Any, str]:
-    """
-    专用加载方法：装载 MiniMax-H3-Image (33B DiT + 32B VLM 编码器) 6 步原生 4K 模块化管线。
-    - 大显存 + 大内存机型 (如 G4 96GB / H100 80GB / A100 High-RAM，VRAM>=65GB 且可用 RAM>=132GB)：
-      采用官方 ComponentsManager(enable_auto_cpu_offload) 在 DDR5 系统内存与显存间整块极速轮换；
-    - 中等显存或标准内存机型 (如 A100 40GB / L4 24GB 或可用 RAM<132GB)：
-      按组件顺序加载并挂载 Diffusers Group Offloading (leaf_level + 磁盘/内存分层卸载) + 4K VAE Tiling，严防 OOM。
-    """
+    """专用加载方法：装载 MiniMax-H3-Image (33B DiT + 32B VLM 编码器) 6 步原生 4K 模块化管线"""
     if total_vram_gb < 22.0:
         raise RuntimeError(
             f"当前 GPU 总显存 ({total_vram_gb:.1f} GB) 不足以运行 MiniMax-H3-Image (33B)！"
             "请切换至 G4 (96GB，推荐)、H100 (80GB)、A100 或 L4 (24GB) 实例。"
         )
-
-    MODEL_DOWNLOAD_STATE["progress"] = 0.22
-    ComponentsManager, ModularPipeline = ensure_minimax_h3_image_dependencies()
-    _trim_linux_cpu_heap()
-    total_ram_gb, avail_ram_gb = _get_system_ram_gb()
     repo_id = spec.get("repo_id") or "MiniMaxAI/MiniMax-H3-Image"
-
-    MODEL_DOWNLOAD_STATE["progress"] = 0.34
-    MODEL_DOWNLOAD_STATE["message"] = "正在构建 MiniMax-H3-Image 本地零拷贝组装目录与共享编码器映射..."
-    assembled_dir = prepare_minimax_h3_image_assembled_dir(
+    ctx = _prepare_minimax_h3_image_staged_ctx(target_id=target_id, repo_id=repo_id, hf_token=hf_token)
+    return _finish_minimax_h3_image_pipeline_locked(
+        ctx=ctx,
         target_id=target_id,
-        repo_id=repo_id,
-        hf_token=hf_token,
-        link_weights=True,
-        stage_nvme_if_low_ram=(avail_ram_gb < 132.0),
+        spec=spec,
+        total_vram_gb=total_vram_gb,
     )
-
-    total_ram_gb, avail_ram_gb = _get_system_ram_gb()
-    if total_vram_gb >= 65.0 and avail_ram_gb >= 132.0:
-        MODEL_DOWNLOAD_STATE["progress"] = 0.56
-        MODEL_DOWNLOAD_STATE["message"] = (
-            f"正在通过 ComponentsManager 装载 MiniMax-H3-Image 至 {total_ram_gb:.0f}GB 内存热备池与 GPU..."
-        )
-        manager = ComponentsManager()
-        manager.enable_auto_cpu_offload(device="cuda")
-        pipe = ModularPipeline.from_pretrained(assembled_dir, components_manager=manager)
-        pipe.load_components(dtype=torch.bfloat16)
-        vae_mod = getattr(pipe, "vae", None)
-        if vae_mod is not None and total_vram_gb < 88.0 and hasattr(vae_mod, "enable_tiling"):
-            vae_mod.enable_tiling()
-        mode_label = f"{spec['name']} · BF16 原生 · ComponentsManager 内存热备"
-        print(
-            f"⚡ [MiniMax-H3-Image] 已启用官方 ComponentsManager 自动显存/内存热备轮换 "
-            f"(VRAM {total_vram_gb:.1f}GB / 可用 RAM {avail_ram_gb:.1f}GB)"
-        )
-        return pipe, mode_label
-
-    # 回退分支：中等显存 (<65GB) 或标准主机内存 (<132GB) 分组件顺序装载 + Group Offloading
-    from diffusers.hooks import apply_group_offloading
-
-    use_disk_offload = avail_ram_gb < 132.0
-    offload_root = os.path.join(os.getcwd(), "models", "_offload_cache", target_id)
-    if use_disk_offload:
-        os.makedirs(offload_root, exist_ok=True)
-
-    pipe = ModularPipeline.from_pretrained(assembled_dir)
-    MODEL_DOWNLOAD_STATE["progress"] = 0.42
-    MODEL_DOWNLOAD_STATE["message"] = "正在加载 MiniMax-H3-Image 调度器与多模态 Processor..."
-    pipe.load_components(names=["scheduler", "tokenizer", "processor"])
-
-    MODEL_DOWNLOAD_STATE["progress"] = 0.54
-    MODEL_DOWNLOAD_STATE["message"] = "正在分层装载 32B 视觉文本编码器 (1/3)..."
-    pipe.load_components(names="text_encoder", dtype=torch.bfloat16)
-    te_disk = os.path.join(offload_root, "text_encoder") if use_disk_offload else None
-    if te_disk:
-        os.makedirs(te_disk, exist_ok=True)
-    apply_group_offloading(
-        pipe.text_encoder,
-        onload_device=torch.device("cuda"),
-        offload_device=torch.device("cpu"),
-        offload_type="leaf_level",
-        use_stream=not use_disk_offload,
-        low_cpu_mem_usage=True,
-        offload_to_disk_path=te_disk,
-    )
-    _trim_linux_cpu_heap()
-
-    MODEL_DOWNLOAD_STATE["progress"] = 0.74
-    MODEL_DOWNLOAD_STATE["message"] = "正在分层装载 33B 图像 DiT 主干 (2/3)..."
-    pipe.load_components(names="transformer", dtype=torch.bfloat16)
-    dit_disk = os.path.join(offload_root, "transformer") if use_disk_offload else None
-    if dit_disk:
-        os.makedirs(dit_disk, exist_ok=True)
-    apply_group_offloading(
-        pipe.transformer,
-        onload_device=torch.device("cuda"),
-        offload_device=torch.device("cpu"),
-        offload_type="leaf_level",
-        use_stream=not use_disk_offload,
-        low_cpu_mem_usage=True,
-        offload_to_disk_path=dit_disk,
-    )
-    _trim_linux_cpu_heap()
-
-    MODEL_DOWNLOAD_STATE["progress"] = 0.88
-    MODEL_DOWNLOAD_STATE["message"] = "正在装载 4K 16MP 图像 VAE 并开启分块解码保护 (3/3)..."
-    pipe.load_components(names="vae", dtype=torch.bfloat16)
-    if hasattr(pipe.vae, "enable_tiling"):
-        pipe.vae.enable_tiling()
-    apply_group_offloading(
-        pipe.vae,
-        onload_device=torch.device("cuda"),
-        offload_device=torch.device("cpu"),
-        offload_type="leaf_level",
-        use_stream=False,
-    )
-    _trim_linux_cpu_heap()
-    tag_suffix = "NVMe 分层卸载" if use_disk_offload else "分层流式卸载"
-    return pipe, f"{spec['name']} · BF16 · {tag_suffix}"
 
 
 def run_minimax_h3_image_inference(
@@ -4037,10 +4698,677 @@ def run_minimax_h3_image_inference(
 
 
 # ==============================================================================
-# 独立功能 2：多模型通用显存加载引擎 (自动卸载旧模型释放显存 + 零拷贝极速加载)
+# 独立功能 2：多模型通用显存加载引擎 (自动卸载旧模型释放显存 + 零 FUSE 卡顿极速加载)
 # ==============================================================================
-def _resolve_and_stage_model_file(model_id: str, fname: str) -> str:
-    """解析模型权重路径；若位于较慢的云盘且 /dev/shm 内存盘充裕，自动预热至内存盘"""
+def _drop_disk_page_cache(file_path: str) -> None:
+    """释放本地磁盘文件占用的 Linux 内核 Page Cache，防止百 GB 拷贝缓存叠加 CPU 张量触发容器 Cgroup OOM"""
+    if (
+        not file_path
+        or file_path.startswith("/dev/shm/")
+        or file_path.startswith("/content/drive/")
+        or not os.path.isfile(file_path)
+    ):
+        return
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        fd = os.open(file_path, os.O_RDONLY)
+        try:
+            if hasattr(os, "fdatasync"):
+                with contextlib.suppress(OSError):
+                    os.fdatasync(fd)
+            with contextlib.suppress(OSError):
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _validate_weight_file_fast(file_path: str) -> Tuple[bool, str]:
+    """亚毫秒级分片完整性自检：校验 .safetensors 头偏移量与真实文件大小、.gguf 魔数与版本，拦截残损坏片"""
+    try:
+        if not file_path or not os.path.isfile(file_path):
+            return False, "文件不存在"
+        st_size = os.path.getsize(file_path)
+        if st_size <= 0:
+            return False, "文件长度为 0"
+        low = file_path.lower()
+        if low.endswith(".safetensors"):
+            if st_size < 16:
+                return False, f"safetensors 文件过小 ({st_size} B)"
+            with open(file_path, "rb") as rf:
+                head8 = rf.read(8)
+                if len(head8) < 8:
+                    return False, "无法读取 safetensors 头部长度"
+                hdr_len = struct.unpack("<Q", head8)[0]
+                if hdr_len < 2 or hdr_len > 64 * 1024 * 1024 or st_size < 8 + hdr_len:
+                    return False, f"safetensors 头部长度非法 ({hdr_len})"
+                hdr_bytes = rf.read(hdr_len)
+                if len(hdr_bytes) < hdr_len:
+                    return False, "safetensors 头部读取不完整"
+            hdr = json.loads(hdr_bytes.decode("utf-8"))
+            if not isinstance(hdr, dict):
+                return False, "safetensors 头部 JSON 结构异常"
+            max_end = 0
+            for k, v in hdr.items():
+                if k == "__metadata__":
+                    continue
+                if isinstance(v, dict):
+                    offsets = v.get("data_offsets")
+                    if isinstance(offsets, list) and len(offsets) == 2:
+                        end_off = int(offsets[1])
+                        if end_off > max_end:
+                            max_end = end_off
+            expected_min = 8 + hdr_len + max_end
+            if st_size < expected_min:
+                return False, f"safetensors 分片截断 ({st_size} < {expected_min})"
+            if st_size > expected_min + 65536:
+                return False, f"safetensors 分片长度异常 ({st_size} > {expected_min + 65536})"
+            return True, "ok"
+        if low.endswith(".gguf"):
+            if st_size <= 64 * 1024:
+                return False, f"GGUF 文件过小 ({st_size} B)"
+            with open(file_path, "rb") as rf:
+                head8 = rf.read(8)
+            if len(head8) < 8 or head8[:4] != b"GGUF":
+                return False, "GGUF 魔数校验失败"
+            ver = struct.unpack("<I", head8[4:8])[0]
+            if ver not in (1, 2, 3, 4):
+                return False, f"不支持的 GGUF 版本 ({ver})"
+            return True, "ok"
+        if low.endswith((".bin", ".pt", ".pth", ".ckpt", ".onnx")):
+            if st_size <= 64 * 1024:
+                return False, f"权重文件过小 ({st_size} B)"
+            return True, "ok"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"完整性校验异常: {exc}"
+
+
+def _heal_corrupt_shard_from_hf(
+    model_id: str,
+    rel_name: str,
+    dst_p: str,
+    drive_src_p: Optional[str] = None,
+) -> Optional[str]:
+    """检测到云盘/本地残损权重分片时，自动隔离坏片并从 HuggingFace 并发重拉健康分片且异步修复云盘"""
+    spec = MODEL_CATALOG.get(model_id) or {}
+    repo_id = str(spec.get("repo_id") or "").strip()
+    if not repo_id:
+        return None
+    with contextlib.suppress(OSError):
+        if os.path.exists(dst_p):
+            os.remove(dst_p)
+    if drive_src_p and drive_src_p.startswith("/content/drive/MyDrive/") and os.path.exists(drive_src_p):
+        with contextlib.suppress(OSError):
+            os.remove(drive_src_p)
+    print(f"🛠️ [分片自愈] 检测到 {rel_name} 校验损坏，正在从 HuggingFace ({repo_id}) 并发重拉健康分片...")
+    MODEL_DOWNLOAD_STATE["message"] = f"检测到分片 {os.path.basename(rel_name)} 损坏，正在自动从 HuggingFace 修复..."
+    dl_root = (
+        f"/dev/shm/EasyColab_Models/{model_id}"
+        if dst_p.startswith(f"/dev/shm/EasyColab_Models/{model_id}/")
+        else os.path.join(os.getcwd(), "models", repo_id)
+    )
+    fixed_p = fast_parallel_hf_download(
+        repo_id=repo_id,
+        filename=rel_name,
+        dest_dir=dl_root,
+        hf_token=os.environ.get("HF_TOKEN", ""),
+        num_connections=8,
+    )
+    if os.path.abspath(fixed_p) != os.path.abspath(dst_p) and os.path.exists(fixed_p):
+        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+        shutil.move(fixed_p, dst_p)
+        fixed_p = dst_p
+    ok_v, reason_v = _validate_weight_file_fast(fixed_p)
+    if not ok_v:
+        raise RuntimeError(f"分片 {rel_name} 修复后仍校验失败: {reason_v}")
+    if _refresh_drive_mount_state() and drive_src_p and drive_src_p.startswith("/content/drive/MyDrive/"):
+        drive_dir = os.path.join(MODEL_BASE_ROOT, repo_id)
+        threading.Thread(
+            target=_async_backup_to_drive,
+            args=(fixed_p, drive_dir, rel_name),
+            daemon=True,
+        ).start()
+    return fixed_p
+
+
+def _reclaim_local_cache_space(
+    needed_bytes: int,
+    target_id: str,
+    tier: str = "nvme",
+    _shm_root: str = "/dev/shm/EasyColab_Models",
+) -> int:
+    """
+    安全 LRU 空间治理：
+    - 绝不删除 /content/drive/ 下的任何云盘原件；
+    - 绝不淘汰目标模型、LOADED_RUNTIMES 常驻模型或 MiniMax-H3/Image 跨模型共享编码器；
+    - 仅在确认云盘 (或 NVMe) 存在完全同尺寸备份副本后，才按最久未使用 (mtime) 清理本地冗余副本。
+    """
+    if needed_bytes <= 0:
+        return 0
+    drive_ok = _refresh_drive_mount_state()
+    loaded_keys = set(LOADED_RUNTIMES.keys()) if isinstance(LOADED_RUNTIMES, dict) else set()
+    protected_mids = {target_id} | loaded_keys
+    protected_encoder_active = ("minimax_h3" in protected_mids) or ("minimax_h3_image" in protected_mids)
+
+    repo_to_mids: Dict[str, List[str]] = {}
+    for mid, mspec in MODEL_CATALOG.items():
+        rid = str(mspec.get("repo_id") or "").strip()
+        if rid:
+            repo_to_mids.setdefault(rid, []).append(mid)
+
+    def _is_protected_shard(mid_list: List[str], rel_path: str) -> bool:
+        if any(m in protected_mids for m in mid_list):
+            return True
+        if protected_encoder_active:
+            norm_rel = rel_path.replace("\\", "/")
+            if ("minimax_h3" in mid_list and norm_rel.startswith("FL2VA/text_encoder/")) or (
+                "minimax_h3_image" in mid_list and norm_rel.startswith("text_encoder/")
+            ):
+                return True
+        return False
+
+    def _has_drive_backup(repo_sub: str, rel_path: str, expected_sz: int) -> bool:
+        if not drive_ok or not repo_sub:
+            return False
+        roots = [MODEL_BASE_ROOT] + [r for r in LEGACY_DRIVE_MODEL_ROOTS if os.path.isdir(r)]
+        for rt in roots:
+            if not rt.startswith("/content/drive/") and MODEL_BASE_ROOT == rt and not drive_ok:
+                continue
+            cand = os.path.join(rt, repo_sub, rel_path)
+            try:
+                if os.path.isfile(cand) and os.path.getsize(cand) == expected_sz:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    freed_total = 0
+    models_root = os.path.join(os.getcwd(), "models")
+
+    if tier == "nvme":
+        offload_base = os.path.join(models_root, "_offload_cache")
+        if os.path.isdir(offload_base):
+            for entry in os.listdir(offload_base):
+                if entry in protected_mids:
+                    continue
+                ep = os.path.join(offload_base, entry)
+                try:
+                    if os.path.isdir(ep):
+                        sz_before = sum(
+                            os.path.getsize(os.path.join(r, fn))
+                            for r, _, fs in os.walk(ep)
+                            for fn in fs
+                            if os.path.isfile(os.path.join(r, fn))
+                        )
+                        shutil.rmtree(ep, ignore_errors=True)
+                        freed_total += sz_before
+                except Exception:
+                    pass
+
+        if not drive_ok or not os.path.isdir(models_root):
+            return freed_total
+
+        evictable: List[Tuple[float, int, str]] = []
+        for owner in os.listdir(models_root):
+            if owner.startswith((".", "_")):
+                continue
+            owner_dir = os.path.join(models_root, owner)
+            if not os.path.isdir(owner_dir):
+                continue
+            for repo in os.listdir(owner_dir):
+                if repo.startswith((".", "_")):
+                    continue
+                repo_dir = os.path.join(owner_dir, repo)
+                if not os.path.isdir(repo_dir):
+                    continue
+                repo_sub = f"{owner}/{repo}"
+                mid_list = repo_to_mids.get(repo_sub, [])
+                for root_d, _, fnames in os.walk(repo_dir):
+                    for fn in fnames:
+                        if fn.startswith("."):
+                            continue
+                        lp = os.path.join(root_d, fn)
+                        if os.path.islink(lp) or not os.path.isfile(lp):
+                            continue
+                        rel_p = os.path.relpath(lp, repo_dir)
+                        if _is_protected_shard(mid_list, rel_p):
+                            continue
+                        try:
+                            st = os.stat(lp)
+                        except OSError:
+                            continue
+                        if _has_drive_backup(repo_sub, rel_p, st.st_size):
+                            evictable.append((st.st_mtime, st.st_size, lp))
+
+        evictable.sort(key=lambda item: item[0])
+        for _, sz, lp in evictable:
+            if freed_total >= needed_bytes:
+                break
+            try:
+                os.remove(lp)
+                freed_total += sz
+            except OSError:
+                pass
+        if freed_total > 0:
+            with _TELEMETRY_LOCK:
+                _CACHED_FILE_STATUS_MAP.clear()
+        return freed_total
+
+    if tier == "shm":
+        if not os.path.isdir(_shm_root):
+            return 0
+        evictable_shm: List[Tuple[float, int, str]] = []
+        for mid in os.listdir(_shm_root):
+            if mid.startswith((".", "_")) or mid in protected_mids:
+                continue
+            mid_dir = os.path.join(_shm_root, mid)
+            if not os.path.isdir(mid_dir):
+                continue
+            repo_sub = str((MODEL_CATALOG.get(mid) or {}).get("repo_id") or "").strip()
+            for root_d, _, fnames in os.walk(mid_dir):
+                for fn in fnames:
+                    if fn.startswith("."):
+                        continue
+                    sp = os.path.join(root_d, fn)
+                    if os.path.islink(sp) or not os.path.isfile(sp):
+                        continue
+                    rel_p = os.path.relpath(sp, mid_dir)
+                    if _is_protected_shard([mid], rel_p):
+                        continue
+                    try:
+                        st = os.stat(sp)
+                    except OSError:
+                        continue
+                    has_nvme = bool(
+                        repo_sub
+                        and os.path.isfile(os.path.join(models_root, repo_sub, rel_p))
+                        and os.path.getsize(os.path.join(models_root, repo_sub, rel_p)) == st.st_size
+                    )
+                    if has_nvme or _has_drive_backup(repo_sub, rel_p, st.st_size):
+                        evictable_shm.append((st.st_mtime, st.st_size, sp))
+        evictable_shm.sort(key=lambda item: item[0])
+        for _, sz, sp in evictable_shm:
+            if freed_total >= needed_bytes:
+                break
+            try:
+                os.remove(sp)
+                freed_total += sz
+            except OSError:
+                pass
+        if freed_total > 0:
+            with _TELEMETRY_LOCK:
+                _CACHED_FILE_STATUS_MAP.clear()
+        return freed_total
+
+    return 0
+
+
+def _copy_from_drive_fast(src_p: str, dst_p: str, streams: int = 4) -> None:
+    """优先通过 rclone copyto 多线程直连拉取云盘分片至本地高速盘（零 FUSE 开销），回退为大缓冲顺序流拷贝"""
+    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+    tmp_dst = f"{dst_p}.staging.{os.getpid()}.{threading.get_ident()}"
+    cancel_ev = globals().get("LOAD_CANCEL_EVENT")
+    drop_fn = globals().get("_drop_disk_page_cache")
+    try:
+        rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+        if (
+            src_p.startswith("/content/drive/MyDrive/")
+            and shutil.which("rclone")
+            and os.path.exists(rc_conf)
+            and _has_rclone_drive_remote(allow_probe=False)
+        ):
+            rel_src = os.path.relpath(src_p, "/content/drive/MyDrive")
+            res = subprocess.run(
+                [
+                    "rclone", "copyto", f"easycolab_gdrive:{rel_src}", tmp_dst,
+                    "--config", rc_conf,
+                    "--multi-thread-streams", str(max(1, int(streams))),
+                    "--multi-thread-cutoff", "64M",
+                    "--buffer-size", "32M",
+                    "--retries", "5",
+                ],
+                check=False,
+                timeout=600,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0 and os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) > 0:
+                os.replace(tmp_dst, dst_p)
+                if callable(drop_fn):
+                    drop_fn(dst_p)
+                return
+            if os.path.exists(tmp_dst):
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_dst)
+        with open(src_p, "rb") as rf, open(tmp_dst, "wb") as wf:
+            while True:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    raise RuntimeError("已取消模型云盘预热")
+                buf = rf.read(32 * 1024 * 1024)
+                if not buf:
+                    break
+                wf.write(buf)
+        os.replace(tmp_dst, dst_p)
+        if callable(drop_fn):
+            drop_fn(dst_p)
+    except Exception:
+        if os.path.exists(tmp_dst):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_dst)
+        raise
+
+
+def _batch_pull_from_drive_fast(
+    items: List[Tuple[str, str, int, str]],
+    group_label: str,
+    prog_start: Optional[float] = None,
+    prog_end: Optional[float] = None,
+    cancel_ev: Optional[threading.Event] = None,
+) -> Dict[str, str]:
+    """
+    单进程批量高并发云盘直拉引擎：
+    1. 将同一模型目录的 N 个分片合并为单次 `rclone copy --files-from-raw` 长连接池拉取，减少 97% 目录遍历 API；
+    2. 实时解析 `--use-json-log` 字节速率刷新进度，内置 50s 僵死看门狗 + 取消信号即时响应；
+    3. 非 rclone 原生 DriveFS 时启用 4 路并发 32MB 大块流拷贝，落地后原子重命名并主动释放磁盘页缓存。
+    """
+    result_map: Dict[str, str] = {}
+    if not items:
+        return result_map
+
+    def _is_cancelled() -> bool:
+        return LOAD_CANCEL_EVENT.is_set() or (cancel_ev is not None and cancel_ev.is_set())
+
+    def _abort_if_cancelled() -> None:
+        if _is_cancelled():
+            raise GenerationAbortedError("已取消模型云盘预热")
+
+    total_bytes = max(1, sum(max(0, int(sz)) for _, _, sz, _ in items))
+    total_gb = total_bytes / (1024 ** 3)
+    rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+    use_rclone = bool(
+        shutil.which("rclone")
+        and os.path.exists(rc_conf)
+        and _has_rclone_drive_remote(allow_probe=False)
+    )
+
+    completed_bytes_before_group = 0
+    stragglers: List[Tuple[str, str, int, str]] = []
+
+    if use_rclone:
+        groups: Dict[str, List[Tuple[str, str, int, str, str]]] = {}
+        for src_p, dst_p, sz, rel_name in items:
+            if not src_p.startswith("/content/drive/MyDrive/"):
+                stragglers.append((src_p, dst_p, sz, rel_name))
+                continue
+            rel_from_drive = os.path.relpath(src_p, "/content/drive/MyDrive")
+            parts = rel_from_drive.split(os.sep)
+            if len(parts) > 3:
+                grp_rel = os.path.join(*parts[:3])
+            else:
+                grp_rel = os.path.dirname(rel_from_drive)
+            grp_drive_root = (
+                os.path.join("/content/drive/MyDrive", grp_rel)
+                if grp_rel
+                else "/content/drive/MyDrive"
+            )
+            rel_in_grp = os.path.relpath(src_p, grp_drive_root).replace("\\", "/")
+            groups.setdefault(grp_drive_root, []).append((src_p, dst_p, sz, rel_name, rel_in_grp))
+
+        for grp_drive_root, grp_items in groups.items():
+            _abort_if_cancelled()
+            rel_grp_root = os.path.relpath(grp_drive_root, "/content/drive/MyDrive").replace("\\", "/")
+            if rel_grp_root == ".":
+                rel_grp_root = ""
+            remote_src = f"easycolab_gdrive:{rel_grp_root}"
+
+            common_parent = os.path.commonpath([os.path.dirname(os.path.abspath(d)) for _, d, _, _, _ in grp_items])
+            os.makedirs(common_parent, exist_ok=True)
+            tmp_stage_dir = os.path.join(
+                common_parent,
+                f".ec_batch_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}",
+            )
+            os.makedirs(tmp_stage_dir, exist_ok=True)
+            list_file = os.path.join(
+                "/tmp" if os.path.isdir("/tmp") else common_parent,
+                f".ec_pull_{os.getpid()}_{uuid.uuid4().hex[:8]}.lst",
+            )
+            with open(list_file, "w", encoding="utf-8") as lf:
+                for _, _, _, _, rel_in_grp in grp_items:
+                    lf.write(rel_in_grp + "\n")
+
+            proc: Optional[subprocess.Popen] = None
+            try:
+                cmd = [
+                    "rclone", "copy",
+                    remote_src,
+                    tmp_stage_dir,
+                    "--config", rc_conf,
+                    "--files-from-raw", list_file,
+                    "--transfers", "4",
+                    "--checkers", "8",
+                    "--multi-thread-streams", "4",
+                    "--multi-thread-cutoff", "64M",
+                    "--drive-chunk-size", "128M",
+                    "--buffer-size", "32M",
+                    "--tpslimit", "10",
+                    "--tpslimit-burst", "20",
+                    "--contimeout", "15s",
+                    "--timeout", "45s",
+                    "--retries", "3",
+                    "--low-level-retries", "5",
+                    "--stats", "0.5s",
+                    "--use-json-log",
+                    "--stats-log-level", "NOTICE",
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                stats_lock = threading.Lock()
+                live_stats: Dict[str, Any] = {
+                    "bytes": 0,
+                    "speed": 0.0,
+                    "last_advance_ts": time.time(),
+                }
+
+                def _read_rclone_stats(p: subprocess.Popen):
+                    try:
+                        if p.stderr is None:
+                            return
+                        for raw_line in p.stderr:
+                            ln = raw_line.strip()
+                            if not ln:
+                                continue
+                            try:
+                                obj = json.loads(ln)
+                                st_obj = obj.get("stats") if isinstance(obj, dict) else None
+                                if isinstance(st_obj, dict):
+                                    b_val = int(st_obj.get("bytes") or 0)
+                                    spd_val = float(st_obj.get("speed") or 0.0)
+                                    with stats_lock:
+                                        if b_val > live_stats["bytes"]:
+                                            live_stats["bytes"] = b_val
+                                            live_stats["last_advance_ts"] = time.time()
+                                        live_stats["speed"] = spd_val
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                t_stats = threading.Thread(target=_read_rclone_stats, args=(proc,), daemon=True)
+                t_stats.start()
+
+                last_disk_probe_ts = time.time()
+                last_disk_bytes = 0
+                stalled = False
+
+                while proc.poll() is None:
+                    if _is_cancelled():
+                        with contextlib.suppress(Exception):
+                            proc.terminate()
+                            proc.wait(timeout=2.0)
+                        if proc.poll() is None:
+                            with contextlib.suppress(Exception):
+                                proc.kill()
+                        raise GenerationAbortedError("已取消模型云盘预热")
+
+                    now_t = time.time()
+                    with stats_lock:
+                        cur_b = int(live_stats["bytes"])
+                        cur_spd = float(live_stats["speed"])
+                        last_adv = float(live_stats["last_advance_ts"])
+
+                    if now_t - last_disk_probe_ts >= 4.0:
+                        last_disk_probe_ts = now_t
+                        cur_disk_b = 0
+                        for root_s, _, sfiles in os.walk(tmp_stage_dir):
+                            for sfn in sfiles:
+                                with contextlib.suppress(OSError):
+                                    cur_disk_b += os.path.getsize(os.path.join(root_s, sfn))
+                        if cur_disk_b > last_disk_bytes:
+                            last_disk_bytes = cur_disk_b
+                            with stats_lock:
+                                live_stats["last_advance_ts"] = now_t
+                                if cur_disk_b > live_stats["bytes"]:
+                                    live_stats["bytes"] = cur_disk_b
+                                    cur_b = cur_disk_b
+                            last_adv = now_t
+
+                    if (now_t - last_adv) > 50.0:
+                        stalled = True
+                        print(f"⚠️ [云盘看门狗] {group_label} 连续 50s 无字节进展，切换并发补拉...")
+                        with contextlib.suppress(Exception):
+                            proc.terminate()
+                            proc.wait(timeout=2.0)
+                        if proc.poll() is None:
+                            with contextlib.suppress(Exception):
+                                proc.kill()
+                        break
+
+                    if prog_start is not None and prog_end is not None:
+                        eff_done = min(total_bytes, completed_bytes_before_group + cur_b)
+                        frac = min(0.99, eff_done / float(total_bytes))
+                        MODEL_DOWNLOAD_STATE["progress"] = round(prog_start + (prog_end - prog_start) * frac, 3)
+                        spd_mbs = cur_spd / (1024 ** 2)
+                        done_gb = eff_done / (1024 ** 3)
+                        spd_str = f" · {spd_mbs:.0f} MB/s" if spd_mbs >= 1.0 else ""
+                        MODEL_DOWNLOAD_STATE["message"] = (
+                            f"⚡ 正在从云盘高速直拉 {group_label} ({done_gb:.1f}/{total_gb:.1f} GB{spd_str})..."
+                        )
+                    time.sleep(0.3)
+
+                t_stats.join(timeout=1.5)
+                _abort_if_cancelled()
+
+                grp_done_bytes = 0
+                for src_p, dst_p, sz, rel_name, rel_in_grp in grp_items:
+                    staged_p = os.path.join(tmp_stage_dir, rel_in_grp)
+                    if not stalled and os.path.isfile(staged_p) and os.path.getsize(staged_p) > 0:
+                        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                        try:
+                            os.replace(staged_p, dst_p)
+                        except OSError:
+                            shutil.move(staged_p, dst_p)
+                        _drop_disk_page_cache(dst_p)
+                        result_map[src_p] = dst_p
+                        grp_done_bytes += max(0, int(sz))
+                    else:
+                        stragglers.append((src_p, dst_p, sz, rel_name))
+                completed_bytes_before_group += grp_done_bytes
+                if prog_start is not None and prog_end is not None and completed_bytes_before_group > 0:
+                    eff_done = min(total_bytes, completed_bytes_before_group)
+                    frac = min(0.99 if stragglers else 1.0, eff_done / float(total_bytes))
+                    MODEL_DOWNLOAD_STATE["progress"] = round(prog_start + (prog_end - prog_start) * frac, 3)
+                    with stats_lock:
+                        cur_spd = float(live_stats.get("speed") or 0.0)
+                    spd_mbs = cur_spd / (1024 ** 2)
+                    done_gb = eff_done / (1024 ** 3)
+                    spd_str = f" · {spd_mbs:.0f} MB/s" if spd_mbs >= 1.0 else ""
+                    MODEL_DOWNLOAD_STATE["message"] = (
+                        f"⚡ 正在从云盘高速直拉 {group_label} ({done_gb:.1f}/{total_gb:.1f} GB{spd_str})..."
+                    )
+            finally:
+                if proc is not None and proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    if os.path.exists(list_file):
+                        os.remove(list_file)
+    else:
+        stragglers.extend(items)
+
+    if stragglers:
+        _abort_if_cancelled()
+        workers = min(4, len(stragglers))
+        prog_lock = threading.Lock()
+        copied_bytes_ref = [completed_bytes_before_group]
+        t_strag = time.time()
+        last_msg_ts = [0.0]
+
+        def _pull_one_fallback(item: Tuple[str, str, int, str]):
+            src_p, dst_p, _sz, rel_name = item
+            _abort_if_cancelled()
+            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+            tmp_dst = f"{dst_p}.staging.{os.getpid()}.{threading.get_ident()}"
+            used_rclone_single = False
+            try:
+                if use_rclone and src_p.startswith("/content/drive/MyDrive/"):
+                    _copy_from_drive_fast(src_p, dst_p, streams=4 if workers > 1 else 8)
+                    used_rclone_single = True
+                if not used_rclone_single:
+                    with open(src_p, "rb") as rf, open(tmp_dst, "wb") as wf:
+                        while True:
+                            _abort_if_cancelled()
+                            buf = rf.read(32 * 1024 * 1024)
+                            if not buf:
+                                break
+                            wf.write(buf)
+                            with prog_lock:
+                                copied_bytes_ref[0] += len(buf)
+                                now_t = time.time()
+                                if prog_start is not None and prog_end is not None and (now_t - last_msg_ts[0]) >= 0.4:
+                                    last_msg_ts[0] = now_t
+                                    frac = min(0.99, copied_bytes_ref[0] / float(total_bytes))
+                                    MODEL_DOWNLOAD_STATE["progress"] = round(prog_start + (prog_end - prog_start) * frac, 3)
+                                    elapsed = max(0.1, now_t - t_strag)
+                                    spd_mbs = max(0.0, (copied_bytes_ref[0] - completed_bytes_before_group) / (1024 ** 2) / elapsed)
+                                    done_gb = copied_bytes_ref[0] / (1024 ** 3)
+                                    MODEL_DOWNLOAD_STATE["message"] = (
+                                        f"⚡ 正在从云盘并发加载 {group_label} ({done_gb:.1f}/{total_gb:.1f} GB · {spd_mbs:.0f} MB/s)..."
+                                    )
+                    os.replace(tmp_dst, dst_p)
+                    _drop_disk_page_cache(dst_p)
+                else:
+                    with prog_lock:
+                        copied_bytes_ref[0] += max(0, int(_sz))
+                        if prog_start is not None and prog_end is not None:
+                            frac = min(0.99, copied_bytes_ref[0] / float(total_bytes))
+                            MODEL_DOWNLOAD_STATE["progress"] = round(prog_start + (prog_end - prog_start) * frac, 3)
+                return src_p, dst_p
+            except Exception:
+                if os.path.exists(tmp_dst):
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp_dst)
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_pull_one_fallback, it) for it in stragglers]
+            for fut in as_completed(futs):
+                sp_done, dp_done = fut.result()
+                result_map[sp_done] = dp_done
+
+    return result_map
+
+
+def _resolve_and_stage_model_file(model_id: str, fname: str, stage_nvme_fallback: bool = True) -> str:
+    """解析模型权重路径；若位于较慢的云盘，优先预热至内存盘或本地高速 NVMe SSD"""
     ram_dir, nvme_dir, drive_dir = _get_model_dirs(model_id)
     existing = _find_existing_model_file(model_id, fname)
     if not existing:
@@ -4049,23 +5377,59 @@ def _resolve_and_stage_model_file(model_id: str, fname: str) -> str:
     if ram_dir and not existing.startswith("/dev/shm/"):
         ram_target = os.path.join(ram_dir, fname)
         if os.path.exists(ram_target) and os.path.getsize(ram_target) == os.path.getsize(existing):
-            return ram_target
+            ok_v, _ = _validate_weight_file_fast(ram_target)
+            if ok_v:
+                return ram_target
+            with contextlib.suppress(OSError):
+                os.remove(ram_target)
         try:
-            os.makedirs(os.path.dirname(ram_target), exist_ok=True)
             free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
             file_sz = os.path.getsize(existing)
+            if free_shm <= file_sz + (2 * 1024 ** 3):
+                _reclaim_local_cache_space((file_sz + 2 * (1024 ** 3)) - free_shm, model_id, tier="shm")
+                free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
             if free_shm > file_sz + (2 * 1024 ** 3):
                 t0 = time.time()
                 print(f"正在将 {fname} ({file_sz/(1024**3):.2f} GB) 高速预热至 /dev/shm 内存盘...")
-                tmp_ram = ram_target + ".staging"
-                with open(existing, "rb") as rf, open(tmp_ram, "wb") as wf:
-                    shutil.copyfileobj(rf, wf, length=32 * 1024 * 1024)
-                os.replace(tmp_ram, ram_target)
+                _copy_from_drive_fast(existing, ram_target, streams=8)
+                ok_v, _ = _validate_weight_file_fast(ram_target)
+                if not ok_v:
+                    _heal_corrupt_shard_from_hf(model_id, fname, ram_target, drive_src_p=existing)
                 dt = max(0.01, time.time() - t0)
                 print(f"{fname} 内存盘预热完成 ({file_sz/(1024**2)/dt:.0f} MB/s)")
                 return ram_target
         except Exception as e:
-            print(f"内存盘预热跳过 ({e})，直接读取原路径")
+            print(f"内存盘预热跳过 ({e})，尝试本地 SSD 预热")
+
+    if stage_nvme_fallback and existing.startswith("/content/drive/"):
+        nvme_target = os.path.join(nvme_dir, fname)
+        try:
+            src_sz = os.path.getsize(existing)
+            if os.path.exists(nvme_target) and os.path.getsize(nvme_target) == src_sz:
+                ok_v, _ = _validate_weight_file_fast(nvme_target)
+                if ok_v:
+                    return nvme_target
+                with contextlib.suppress(OSError):
+                    os.remove(nvme_target)
+            os.makedirs(os.path.dirname(nvme_target), exist_ok=True)
+            free_nvme = shutil.disk_usage(nvme_dir).free
+            if free_nvme <= src_sz + (16 * 1024 ** 3):
+                _reclaim_local_cache_space((src_sz + 16 * (1024 ** 3)) - free_nvme, model_id, tier="nvme")
+                free_nvme = shutil.disk_usage(nvme_dir).free
+            if free_nvme > src_sz + (16 * 1024 ** 3):
+                t0 = time.time()
+                print(f"⚡ [NVMe 高速缓存] 正在从云盘直连拉取 {os.path.basename(fname)} ({src_sz/(1024**3):.2f} GB) 至本地 SSD...")
+                _copy_from_drive_fast(existing, nvme_target, streams=8)
+                ok_v, _ = _validate_weight_file_fast(nvme_target)
+                if not ok_v:
+                    _heal_corrupt_shard_from_hf(model_id, fname, nvme_target, drive_src_p=existing)
+                dt = max(0.01, time.time() - t0)
+                print(f"⚡ {os.path.basename(fname)} 本地 SSD 预热完成 ({src_sz/(1024**2)/dt:.0f} MB/s)")
+                _trigger_bg_file_status_refresh(model_id)
+                return nvme_target
+        except Exception as e:
+            print(f"ℹ️ 本地 NVMe 预热跳过 ({e})，继续读取原路径")
+
     return existing
 
 
@@ -4074,8 +5438,10 @@ def _stage_model_files_to_local_nvme(
     paths: List[str],
     rel_names: List[str],
     group_label: str,
+    prog_start: Optional[float] = None,
+    prog_end: Optional[float] = None,
 ) -> List[str]:
-    """当分片仍需走磁盘映射且原文件位于慢速云盘 FUSE (/content/drive) 时，若本地 NVMe 空间充裕则整组顺序缓存至本地高速 SSD"""
+    """将位于慢速云盘 FUSE (/content/drive) 的权重分片批量拉取至本地高速 NVMe SSD，执行完整性校验与页缓存清理"""
     if not paths or len(paths) != len(rel_names):
         return paths
     _, nvme_dir, _ = _get_model_dirs(model_id)
@@ -4086,7 +5452,7 @@ def _stage_model_files_to_local_nvme(
         os.makedirs(nvme_dir, exist_ok=True)
         free_nvme_bytes = shutil.disk_usage(nvme_dir).free
         needed_bytes = 0
-        stage_plan: List[Tuple[int, str, str, int]] = []
+        stage_plan: List[Tuple[int, str, str, int, str]] = []
         result_paths = list(paths)
 
         for idx, (src_p, rel_name) in enumerate(zip(paths, rel_names)):
@@ -4095,37 +5461,240 @@ def _stage_model_files_to_local_nvme(
             src_sz = os.path.getsize(src_p)
             dst_p = os.path.join(nvme_dir, rel_name)
             if os.path.exists(dst_p) and os.path.getsize(dst_p) == src_sz:
-                result_paths[idx] = dst_p
-                continue
+                ok_v, _ = _validate_weight_file_fast(dst_p)
+                if ok_v:
+                    result_paths[idx] = dst_p
+                    continue
+                with contextlib.suppress(OSError):
+                    os.remove(dst_p)
             needed_bytes += src_sz
-            stage_plan.append((idx, src_p, dst_p, src_sz))
+            stage_plan.append((idx, src_p, dst_p, src_sz, rel_name))
 
         if not stage_plan:
             return result_paths
 
-        # 保留至少 22GB 本地磁盘安全余量，避免挤占视频导出与系统空间
-        if free_nvme_bytes <= needed_bytes + (22 * 1024 ** 3):
+        reserve_margin = 16 * (1024 ** 3)
+        if free_nvme_bytes <= needed_bytes + reserve_margin:
+            reclaimed = _reclaim_local_cache_space(
+                (needed_bytes + reserve_margin) - free_nvme_bytes,
+                model_id,
+                tier="nvme",
+            )
+            if reclaimed > 0:
+                free_nvme_bytes = shutil.disk_usage(nvme_dir).free
+
+        budget_bytes = max(0, free_nvme_bytes - reserve_margin)
+        fitted_plan: List[Tuple[int, str, str, int, str]] = []
+        planned_bytes = 0
+        for item in stage_plan:
+            if planned_bytes + item[3] <= budget_bytes:
+                fitted_plan.append(item)
+                planned_bytes += item[3]
+
+        if not fitted_plan:
             return result_paths
 
-        total_gb = needed_bytes / (1024 ** 3)
-        print(f"⚡ [NVMe 高速缓存] 正在将 {group_label} ({len(stage_plan)} 个分片 / {total_gb:.1f} GB) 从云盘顺序预热至本地 NVMe SSD...")
+        total_gb = planned_bytes / (1024 ** 3)
+        use_rclone_fast = _has_rclone_drive_remote(allow_probe=False)
+        print(
+            f"⚡ [NVMe 高速缓存] 正在将 {group_label} ({len(fitted_plan)}/{len(stage_plan)} 个分片 / {total_gb:.1f} GB) "
+            f"从云盘{'单进程长连接池直拉' if use_rclone_fast else '4路并发流拷贝'}至本地 NVMe SSD..."
+        )
         t_all = time.time()
-        for step_i, (idx, src_p, dst_p, src_sz) in enumerate(stage_plan, start=1):
-            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-            MODEL_DOWNLOAD_STATE["message"] = (
-                f"正在将 {group_label} 高速缓存至本地 SSD ({step_i}/{len(stage_plan)})，消除后续换入延迟..."
-            )
-            tmp_dst = dst_p + ".staging"
-            with open(src_p, "rb") as rf, open(tmp_dst, "wb") as wf:
-                shutil.copyfileobj(rf, wf, length=32 * 1024 * 1024)
-            os.replace(tmp_dst, dst_p)
-            result_paths[idx] = dst_p
+        batch_items = [(src_p, dst_p, src_sz, rel_name) for _, src_p, dst_p, src_sz, rel_name in fitted_plan]
+        pulled_map = _batch_pull_from_drive_fast(
+            batch_items,
+            group_label=group_label,
+            prog_start=prog_start,
+            prog_end=prog_end,
+        )
+
+        for idx, src_p, dst_p, _sz, rel_name in fitted_plan:
+            staged_dst = pulled_map.get(src_p, dst_p)
+            if os.path.isfile(staged_dst):
+                ok_v, reason_v = _validate_weight_file_fast(staged_dst)
+                if not ok_v:
+                    print(f"⚠️ [完整性校验未通过] {rel_name}: {reason_v}")
+                    healed = _heal_corrupt_shard_from_hf(model_id, rel_name, staged_dst, drive_src_p=src_p)
+                    if healed:
+                        staged_dst = healed
+                result_paths[idx] = staged_dst
+
         dt_all = max(0.05, time.time() - t_all)
         print(f"⚡ [NVMe 高速缓存] {group_label} 本地 SSD 预热完成 ({total_gb / dt_all * 1024:.0f} MB/s)")
+        _trigger_bg_file_status_refresh(model_id)
         return result_paths
+    except GenerationAbortedError:
+        raise
     except Exception as e:
         print(f"ℹ️ 本地 NVMe 预热跳过 ({e})，继续读取原路径")
         return paths
+
+
+def _resolve_and_stage_model_files_batch(
+    model_id: str,
+    rel_names: List[str],
+    group_label: str,
+    prog_start: float = 0.20,
+    prog_end: float = 0.52,
+) -> List[str]:
+    """统一批量高速预热路径：优先整批拉入 /dev/shm 内存盘（0磁盘写开销），否则批量拉入本地 NVMe 并校验"""
+    ram_dir, _, drive_dir = _get_model_dirs(model_id)
+    paths: List[str] = []
+    for fn in rel_names:
+        cand = _find_existing_model_file(model_id, fn) or os.path.join(drive_dir, fn)
+        if not cand.startswith("/content/drive/") and os.path.isfile(cand):
+            ok_v, reason_v = _validate_weight_file_fast(cand)
+            if not ok_v:
+                print(f"⚠️ [本地分片校验失败] {fn}: {reason_v}，尝试从云盘或 HF 恢复...")
+                drive_cand = os.path.join(drive_dir, fn)
+                if _refresh_drive_mount_state() and os.path.isfile(drive_cand):
+                    with contextlib.suppress(OSError):
+                        os.remove(cand)
+                    cand = drive_cand
+                else:
+                    cand = _heal_corrupt_shard_from_hf(model_id, fn, cand, drive_src_p=None) or cand
+        paths.append(cand)
+
+    if ram_dir and any(not p.startswith("/dev/shm/") and os.path.isfile(p) for p in paths):
+        ram_items: List[Tuple[str, str, int, str]] = []
+        ram_needed = 0
+        ram_targets = list(paths)
+        for idx, (src_p, fn) in enumerate(zip(paths, rel_names)):
+            if src_p.startswith("/dev/shm/") or not os.path.isfile(src_p):
+                continue
+            rt = os.path.join(ram_dir, fn)
+            src_sz = os.path.getsize(src_p)
+            if os.path.isfile(rt) and os.path.getsize(rt) == src_sz:
+                ok_v, _ = _validate_weight_file_fast(rt)
+                if ok_v:
+                    ram_targets[idx] = rt
+                    continue
+                with contextlib.suppress(OSError):
+                    os.remove(rt)
+            ram_needed += src_sz
+            ram_items.append((src_p, rt, src_sz, fn))
+
+        if not ram_items:
+            return ram_targets
+
+        free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
+        if free_shm <= ram_needed + (2 * 1024 ** 3):
+            _reclaim_local_cache_space((ram_needed + 2 * (1024 ** 3)) - free_shm, model_id, tier="shm")
+            free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
+
+        if free_shm > ram_needed + (2 * 1024 ** 3):
+            t0 = time.time()
+            total_gb = ram_needed / (1024 ** 3)
+            print(f"⚡ [RAMDisk 内存盘直拉] 正在批量预热 {group_label} ({len(ram_items)} 个分片 / {total_gb:.1f} GB) 至 /dev/shm...")
+            pulled_map = _batch_pull_from_drive_fast(
+                ram_items,
+                group_label=f"{group_label} (内存盘)",
+                prog_start=prog_start,
+                prog_end=prog_end,
+            )
+            for idx, (src_p, fn) in enumerate(zip(paths, rel_names)):
+                if src_p in pulled_map:
+                    dst_r = pulled_map[src_p]
+                    ok_v, reason_v = _validate_weight_file_fast(dst_r)
+                    if not ok_v:
+                        print(f"⚠️ [内存盘分片校验未通过] {fn}: {reason_v}")
+                        dst_r = _heal_corrupt_shard_from_hf(model_id, fn, dst_r, drive_src_p=src_p) or dst_r
+                    ram_targets[idx] = dst_r
+            dt = max(0.05, time.time() - t0)
+            print(f"⚡ [RAMDisk 内存盘] {group_label} 预热完成 ({total_gb / dt * 1024:.0f} MB/s)")
+            _trigger_bg_file_status_refresh(model_id)
+            return ram_targets
+
+    staged = _stage_model_files_to_local_nvme(
+        model_id,
+        paths,
+        rel_names,
+        group_label,
+        prog_start=prog_start,
+        prog_end=prog_end,
+    )
+    for idx, (p, fn) in enumerate(zip(staged, rel_names)):
+        if p.startswith("/content/drive/") and os.path.isfile(p):
+            ok_v, reason_v = _validate_weight_file_fast(p)
+            if not ok_v:
+                print(f"⚠️ [云盘分片校验失败] {fn}: {reason_v}")
+                healed = _heal_corrupt_shard_from_hf(model_id, fn, os.path.join(os.getcwd(), "models", MODEL_CATALOG[model_id]["repo_id"], fn), drive_src_p=p)
+                if healed:
+                    staged[idx] = healed
+    return staged
+
+
+def _stage_model_dir_from_drive_if_needed(
+    target_id: str,
+    spec: Dict[str, Any],
+    model_dir: str,
+    prog_start: float = 0.30,
+    prog_end: float = 0.55,
+) -> str:
+    """当 Diffusers/Transformers 目录位于 /content/drive 时，将配置与权重安全预热至 /dev/shm 或本地 NVMe 目录再加载"""
+    if not model_dir or not model_dir.startswith("/content/drive/") or not spec.get("files"):
+        return model_dir
+    ram_dir, nvme_dir, _ = _get_model_dirs(target_id)
+    try:
+        rel_names = [fn for fn, _ in spec["files"]]
+        src_paths: List[str] = []
+        total_weight_bytes = 0
+        for fn in rel_names:
+            cand = _find_existing_model_file(target_id, fn) or os.path.join(model_dir, fn)
+            src_paths.append(cand)
+            if os.path.isfile(cand):
+                total_weight_bytes += os.path.getsize(cand)
+
+        use_ram = False
+        if ram_dir and total_weight_bytes > 0:
+            free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
+            if free_shm <= total_weight_bytes + (2 * 1024 ** 3):
+                _reclaim_local_cache_space((total_weight_bytes + 2 * (1024 ** 3)) - free_shm, target_id, tier="shm")
+                free_shm = _safe_shm_available_bytes(reserve_ram_gb=34.0)
+            use_ram = free_shm > total_weight_bytes + (2 * 1024 ** 3)
+
+        target_local_dir = ram_dir if use_ram else nvme_dir
+        os.makedirs(target_local_dir, exist_ok=True)
+        weight_exts = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".ckpt")
+        for root_d, _, files in os.walk(model_dir):
+            rel_root = os.path.relpath(root_d, model_dir)
+            for fn in files:
+                if fn.lower().endswith(weight_exts):
+                    continue
+                src_cfg = os.path.join(root_d, fn)
+                dst_cfg_dir = target_local_dir if rel_root == "." else os.path.join(target_local_dir, rel_root)
+                os.makedirs(dst_cfg_dir, exist_ok=True)
+                dst_cfg = os.path.join(dst_cfg_dir, fn)
+                if not os.path.exists(dst_cfg):
+                    shutil.copy2(src_cfg, dst_cfg)
+
+        if use_ram and ram_dir:
+            staged_paths = _resolve_and_stage_model_files_batch(
+                target_id,
+                rel_names,
+                spec.get("name") or target_id,
+                prog_start=prog_start,
+                prog_end=prog_end,
+            )
+            if staged_paths and all(p.startswith(os.path.abspath(ram_dir)) and os.path.exists(p) for p in staged_paths):
+                return ram_dir
+
+        staged_paths = _stage_model_files_to_local_nvme(
+            target_id,
+            src_paths,
+            rel_names,
+            spec.get("name") or target_id,
+            prog_start=prog_start,
+            prog_end=prog_end,
+        )
+        if staged_paths and all(p.startswith(os.path.abspath(nvme_dir)) and os.path.exists(p) for p in staged_paths):
+            return nvme_dir
+    except GenerationAbortedError:
+        raise
+    except Exception as e:
+        print(f"ℹ️ 模型目录本地预热跳过 ({e})，继续使用原目录")
+    return model_dir
 
 
 def _make_noproxy_opener():
@@ -4185,9 +5754,10 @@ def _download_file_to_path(url: str, dst_path: str, desc: str = ""):
                 MODEL_DOWNLOAD_STATE["message"] = f"{desc} ({done/(1024**2):.0f}/{total/(1024**2):.0f} MB · {pct}%)"
 
 
-def _ensure_llama_server_binary() -> Tuple[str, Dict[str, str]]:
+def _ensure_llama_server_binary(silent: bool = False) -> Tuple[str, Dict[str, str]]:
     """
     自动安装/校验官方 ggml-org/llama.cpp Linux x64 CUDA 12.8 预编译 llama-server + cudart 二进制。
+    优先从 Google Drive `_runtime_cache` 免外网秒级恢复，首次安装校验后异步回写云盘；
     固定使用 ubuntu-cuda-12.x（NVIDIA 驱动向下兼容 CUDA 12.x/13.0/13.5+ 全系驱动，避免 CUDA 13.5 PTX 在 Colab 13.0 驱动上报 unsupported toolchain）。
     """
     install_dir = (
@@ -4196,6 +5766,7 @@ def _ensure_llama_server_binary() -> Tuple[str, Dict[str, str]]:
         else os.path.join(os.getcwd(), "llama_cpp_cuda")
     )
     os.makedirs(install_dir, exist_ok=True)
+    drive_rt_archive = "/content/drive/MyDrive/EasyColab_Models/_runtime_cache/llama_cuda12_x64_v1.tar.gz"
 
     def _find_server_bin() -> Optional[str]:
         for root, _, files in os.walk(install_dir):
@@ -4243,12 +5814,56 @@ def _ensure_llama_server_binary() -> Tuple[str, Dict[str, str]]:
         except Exception as ex:
             return False, str(ex)
 
+    def _safe_extract_tar_gz(tar_p: str, dst_d: str) -> None:
+        with tarfile.open(tar_p, "r:gz") as tf:
+            for member in tf.getmembers():
+                m_parts = member.name.split("/")
+                if member.name.startswith("/") or ".." in m_parts:
+                    raise RuntimeError(f"非法的归档路径: {member.name}")
+            try:
+                tf.extractall(dst_d, filter="data")
+            except TypeError:
+                tf.extractall(dst_d)
+
     existing_bin = _find_server_bin()
     if existing_bin and _has_cudart12():
         env = _build_llama_ld_env(install_dir)
         ok, _ = _verify_server_bin(existing_bin, env)
         if ok:
             return existing_bin, env
+
+    if _refresh_drive_mount_state() and os.path.isfile(drive_rt_archive):
+        try:
+            if os.path.getsize(drive_rt_archive) > 5 * 1024 * 1024:
+                shutil.rmtree(install_dir, ignore_errors=True)
+                os.makedirs(install_dir, exist_ok=True)
+                if not silent:
+                    MODEL_DOWNLOAD_STATE["message"] = "正在从 Google Drive 极速恢复已缓存的 llama.cpp CUDA 引擎..."
+                    print("[GGUF 引擎] 正在从云盘缓存直拉预编译 llama-server + CUDA 12 动态库...")
+                tmp_drive_tar = os.path.join(install_dir, "llama_drive_cache.tar.gz")
+                _copy_from_drive_fast(drive_rt_archive, tmp_drive_tar, streams=4)
+                _safe_extract_tar_gz(tmp_drive_tar, install_dir)
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_drive_tar)
+                cached_bin = _find_server_bin()
+                if cached_bin and _has_cudart12():
+                    env = _build_llama_ld_env(install_dir)
+                    ok, ver_out = _verify_server_bin(cached_bin, env)
+                    if ok:
+                        first_line = ver_out.splitlines()[0] if ver_out else "ready"
+                        if not silent:
+                            print(f"[GGUF 引擎] 已从云盘免联网极速恢复 llama-server CUDA ({first_line})")
+                        return cached_bin, env
+                shutil.rmtree(install_dir, ignore_errors=True)
+                os.makedirs(install_dir, exist_ok=True)
+        except Exception as cache_err:
+            if not silent:
+                print(f"[GGUF 引擎] 云盘缓存恢复跳过 ({cache_err})，改走 GitHub 下载...")
+            shutil.rmtree(install_dir, ignore_errors=True)
+            os.makedirs(install_dir, exist_ok=True)
+
+    if silent:
+        return "", {}
 
     shutil.rmtree(install_dir, ignore_errors=True)
     os.makedirs(install_dir, exist_ok=True)
@@ -4317,6 +5932,31 @@ def _ensure_llama_server_binary() -> Tuple[str, Dict[str, str]]:
 
     first_line = ver_out.splitlines()[0] if ver_out else "ready"
     print(f"[GGUF 引擎] llama-server CUDA 引擎校验通过 ({first_line})")
+
+    if _refresh_drive_mount_state() and not os.path.isfile(drive_rt_archive):
+        def _cache_llama_bundle_to_drive():
+            stage_tar = os.path.join("/tmp" if os.path.isdir("/tmp") else os.getcwd(), f".llama_bundle_stage_{os.getpid()}.tar.gz")
+            try:
+                _wait_for_foreground_drive_idle(180.0)
+                if not _refresh_drive_mount_state():
+                    return
+                if shutil.disk_usage("/content/drive/MyDrive").free <= 512 * 1024 * 1024:
+                    return
+                with tarfile.open(stage_tar, "w:gz") as tf:
+                    for entry in os.listdir(install_dir):
+                        tf.add(os.path.join(install_dir, entry), arcname=entry)
+                os.makedirs(os.path.dirname(drive_rt_archive), exist_ok=True)
+                _stream_file_to_drive_zero_cache(stage_tar, drive_rt_archive)
+                print("[GGUF 引擎] 已将 llama.cpp CUDA 引擎缓存至 Google Drive，下次开机免联网秒级恢复！")
+            except Exception as exc:
+                print(f"[GGUF 引擎] 云盘缓存写入跳过 ({exc})")
+            finally:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(stage_tar):
+                        os.remove(stage_tar)
+
+        threading.Thread(target=_cache_llama_bundle_to_drive, daemon=True).start()
+
     return bin_path, env
 
 
@@ -4344,13 +5984,18 @@ def _start_qwen_gguf_server(
     model_id: str = "qwen38_27b_gguf",
     model_name: str = "Qwen3.8-27B",
     total_weights_gb: Optional[float] = None,
+    prebuilt_llama: Optional[Tuple[str, Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
     启动驻留 GPU 的 llama-server 实例加载 GGUF 主模型 + 可选 mmproj 视觉投影器 + 可选 MTP 投机解码头。
     集成 Unsloth Native MTP 投机解码 (--spec-type draft-mtp)、GPU 端采样 (--backend-sampling)、
     超大 MoE 专家权重自动异构卸载 (-ot ".ffn_.*_exps.=CPU") 与 q8_0/q4_0 高带宽 KV Cache。
     """
-    bin_path, env = _ensure_llama_server_binary()
+    bin_path, env = (
+        prebuilt_llama
+        if (prebuilt_llama and prebuilt_llama[0])
+        else _ensure_llama_server_binary()
+    )
 
     try:
         weights_gb = float(total_weights_gb) if (total_weights_gb and total_weights_gb > 0) else (os.path.getsize(gguf_path) / (1024 ** 3))
@@ -4672,9 +6317,11 @@ def _unload_all_gpu_models():
 
 
 def unload_model_from_vram_core(model_id: Optional[str] = None) -> Tuple[bool, str]:
-    """供客户端按需独立卸载单个或全部显存驻留模型（立即中断正在进行的推理任务以避免死锁）"""
+    """供客户端按需独立卸载单个或全部显存驻留模型（立即中断正在进行的推理或加载任务以避免死锁）"""
     touch_activity()
     ABORT_GENERATION_EVENT.set()
+    LOAD_CANCEL_EVENT.set()
+    _PREWARM_ABORT_EVENT.set()
     for jid, j in list(JOBS.items()):
         if j.get("status") in ("queued", "running") and (not model_id or model_id == "all" or j.get("model_id") == model_id):
             ev = _JOB_CANCEL_EVENTS.get(jid)
@@ -4685,7 +6332,7 @@ def unload_model_from_vram_core(model_id: Optional[str] = None) -> Tuple[bool, s
             j["message"] = "已终止推理并从显存卸载该模型"
     with CONSOLE_LOCK:
         ACTIVE_TQDM_BARS.clear()
-    with GPU_LOCK:
+    with MODEL_STAGE_LOCK, GPU_LOCK:
         try:
             removed = _unload_model_locked(model_id)
             free_gb = (torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3)) if torch.cuda.is_available() else 0.0
@@ -4700,6 +6347,7 @@ def unload_model_from_vram_core(model_id: Optional[str] = None) -> Tuple[bool, s
             return True, msg
         finally:
             ABORT_GENERATION_EVENT.clear()
+            LOAD_CANCEL_EVENT.clear()
 
 
 def _ensure_vram_for_new_model_locked(target_id: str, required_free_gb: float) -> List[str]:
@@ -4790,6 +6438,7 @@ def load_model_to_vram_core(
     offload_mode: str = "disk",
     hf_token: str = "",
     context_length: Optional[int] = None,
+    _preclaimed: bool = False,
 ) -> Tuple[bool, str]:
     global SELECTED_MODEL_ID, QWEN_CONTEXT_LENGTH
     touch_activity()
@@ -4798,308 +6447,239 @@ def load_model_to_vram_core(
         QWEN_CONTEXT_LENGTH = _clamp_context_length(context_length)
     ctx_len = QWEN_CONTEXT_LENGTH
 
-    if MODEL_DOWNLOAD_STATE["is_loading_vram"]:
-        return False, "模型正在加载进显存中，请稍候..."
-
-    if not torch.cuda.is_available():
-        return False, "未检测到 CUDA GPU！请在 Colab 中切换为 G4 / A100 / L4 GPU。"
-
-    norm_id = _normalize_builtin_model_alias(model_id)
-    target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-    SELECTED_MODEL_ID = target_id
-    spec = MODEL_CATALOG[target_id]
-    pipeline_arch = spec.get("pipeline_arch") or target_id
-    file_status = check_model_files_status(target_id)
-    auto_switched_notice = ""
-
-    if target_id == "qwen38_27b_gguf":
-        if not (
-            _find_existing_model_file("qwen38_27b_gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf")
-            and _find_existing_model_file("qwen38_27b_gguf", "mmproj-F16.gguf")
-        ):
-            return False, f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
-    elif pipeline_arch == "gguf":
-        main_ggufs = [
-            fn for fn, _ in spec.get("files", [])
-            if fn.lower().endswith(".gguf") and "mmproj" not in fn.lower() and "/mtp" not in fn.lower() and not os.path.basename(fn.lower()).startswith("mtp")
-        ]
-        if not main_ggufs or not all(_find_existing_model_file(target_id, fn) for fn in main_ggufs):
-            return False, f"{spec['name']} GGUF 主权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
-    else:
-        if not file_status["all_downloaded"]:
-            return False, f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+    with _MODEL_TASK_DISPATCH_LOCK:
+        if not _preclaimed:
+            if MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+                return False, "模型正在加载进显存中，请稍候..."
+            MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
 
     t_start = time.time()
-    MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
-    MODEL_DOWNLOAD_STATE["progress"] = 0.12
-    MODEL_DOWNLOAD_STATE["message"] = f"正在评估显存余量并装载 {spec['name']} 至 GPU..."
+    LOAD_CANCEL_EVENT.clear()
+    _PREWARM_ABORT_EVENT.set()
     with CONSOLE_LOCK:
         ACTIVE_TQDM_BARS.clear()
+    spec: Dict[str, Any] = MODEL_CATALOG.get(SELECTED_MODEL_ID, {"name": str(model_id or "模型")})
 
-    with GPU_LOCK:
-        try:
-            total_vram_gb = torch.cuda.mem_get_info("cuda")[1] / (1024 ** 3)
-            vram_limit = max(8.0, total_vram_gb - 2.5)
-            approx_gb = float(spec.get("approx_size_gb") or 20.0)
+    try:
+        if not torch.cuda.is_available():
+            err_no_gpu = "未检测到 CUDA GPU！请在 Colab 中切换为 G4 / A100 / L4 GPU。"
+            MODEL_DOWNLOAD_STATE["message"] = err_no_gpu
+            return False, err_no_gpu
 
-            # 计算新模型所需最小空闲显存阈值：余量充足时自动与已加载模型共驻显存！
-            if target_id == "qwen38_27b":
-                required_free_gb = 53.0
-            elif pipeline_arch in ("qwen38_27b_gguf", "gguf"):
-                q4_kv_gb = (ctx_len / 262144.0) * 4.6
-                required_free_gb = min(max(12.0, approx_gb + 2.0 + q4_kv_gb), max(12.0, total_vram_gb - 1.2))
-            elif pipeline_arch in ("minimax_h3", "minimax_h3_image"):
-                # BF16 单阶段峰值约 62.5GB；在 G4 (96GB) 上可与 Qwen3.8-GGUF (~21GB) 同时共驻显存
-                required_free_gb = min(65.0, max(24.0, total_vram_gb - 5.0))
-            elif pipeline_arch == "transformers":
-                required_free_gb = min(max(12.0, approx_gb + 3.0), max(12.0, total_vram_gb - 1.5))
-            else:
-                required_free_gb = 24.0
+        norm_id = _normalize_builtin_model_alias(model_id)
+        target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
+        SELECTED_MODEL_ID = target_id
+        spec = MODEL_CATALOG[target_id]
+        pipeline_arch = spec.get("pipeline_arch") or target_id
+        file_status = check_model_files_status(target_id)
+        auto_switched_notice = ""
 
-            if torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3) < required_free_gb and COMFYUI_STATE.get("is_running"):
-                free_comfyui_vram_core()
-            evicted_names = _ensure_vram_for_new_model_locked(target_id, required_free_gb)
-            free_before_gb = torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3)
+        if target_id == "qwen38_27b_gguf":
+            if not (
+                _find_existing_model_file("qwen38_27b_gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf")
+                and _find_existing_model_file("qwen38_27b_gguf", "mmproj-F16.gguf")
+            ):
+                err_inc = f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err_inc
+                return False, err_inc
+        elif pipeline_arch == "gguf":
+            main_ggufs = [
+                fn for fn, _ in spec.get("files", [])
+                if fn.lower().endswith(".gguf") and "mmproj" not in fn.lower() and "/mtp" not in fn.lower() and not os.path.basename(fn.lower()).startswith("mtp")
+            ]
+            if not main_ggufs or not all(_find_existing_model_file(target_id, fn) for fn in main_ggufs):
+                err_inc = f"{spec['name']} GGUF 主权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err_inc
+                return False, err_inc
+        else:
+            if not file_status["all_downloaded"]:
+                err_inc = f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err_inc
+                return False, err_inc
 
-            vram_config = {
-                "offload_dtype": "disk",
-                "offload_device": "disk",
-                "onload_dtype": "disk",
-                "onload_device": "disk",
-                "preparing_dtype": torch.bfloat16,
-                "preparing_device": "cuda",
-                "computation_dtype": torch.bfloat16,
-                "computation_device": "cuda",
-            }
+        MODEL_DOWNLOAD_STATE["progress"] = 0.08
+        MODEL_DOWNLOAD_STATE["message"] = f"正在评估显存余量并准备预热 {spec['name']} 权重..."
 
-            new_pipe = None
-            new_llm = None
-            mode_label = spec["name"]
-            repo_id = spec.get("repo_id", "")
+        total_vram_gb = torch.cuda.mem_get_info("cuda")[1] / (1024 ** 3)
+        vram_limit = max(8.0, total_vram_gb - 2.5)
+        approx_gb = float(spec.get("approx_size_gb") or 20.0)
 
+        if target_id == "qwen38_27b" and total_vram_gb < 49.0:
+            raise RuntimeError(
+                f"当前 GPU 总显存 ({total_vram_gb:.1f} GB) 不足以加载 "
+                f"Qwen3.8-27B BF16 原生权重（需约 52 GB 显存，推荐 A100 80GB）。"
+                f"若在 L4 (24GB) 或中低显存运行，请在模型中心选择独立的「Qwen3.8-27B-GGUF (UD-Q4_K_M)」量化版！"
+            )
+        if pipeline_arch == "minimax_h3_image" and total_vram_gb < 22.0:
+            raise RuntimeError(
+                f"当前 GPU 总显存 ({total_vram_gb:.1f} GB) 不足以运行 MiniMax-H3-Image (33B)！"
+                "请切换至 G4 (96GB，推荐)、H100 (80GB)、A100 或 L4 (24GB) 实例。"
+            )
+
+        # 计算新模型所需最小空闲显存阈值：余量充足时自动与已加载模型共驻显存！
+        if target_id == "qwen38_27b":
+            required_free_gb = 53.0
+        elif pipeline_arch in ("qwen38_27b_gguf", "gguf"):
+            q4_kv_gb = (ctx_len / 262144.0) * 4.6
+            required_free_gb = min(max(12.0, approx_gb + 2.0 + q4_kv_gb), max(12.0, total_vram_gb - 1.2))
+        elif pipeline_arch in ("minimax_h3", "minimax_h3_image"):
+            # BF16 单阶段峰值约 62.5GB；在 G4 (96GB) 上可与 Qwen3.8-GGUF (~21GB) 同时共驻显存
+            required_free_gb = min(65.0, max(24.0, total_vram_gb - 5.0))
+        elif pipeline_arch == "transformers":
+            required_free_gb = min(max(12.0, approx_gb + 3.0), max(12.0, total_vram_gb - 1.5))
+        else:
+            required_free_gb = 24.0
+
+        evicted_names: List[str] = []
+        if torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3) < required_free_gb and COMFYUI_STATE.get("is_running"):
+            free_comfyui_vram_core()
+        # 非阻塞预腾退：若 GPU 当前空闲，在从云盘预热前先释放旧模型占用的百 GB 系统内存与显存
+        if LOADED_RUNTIMES and GPU_LOCK.acquire(blocking=False):
+            try:
+                evicted_names.extend(_ensure_vram_for_new_model_locked(target_id, required_free_gb))
+            finally:
+                GPU_LOCK.release()
+
+        repo_id = spec.get("repo_id", "")
+        staged_ctx: Dict[str, Any] = {}
+
+        with contextlib.ExitStack() as stage_stack:
+            stage_stack.enter_context(MODEL_STAGE_LOCK)
+            stage_stack.enter_context(_foreground_drive_read_scope())
+
+            if LOAD_CANCEL_EVENT.is_set():
+                raise GenerationAbortedError("已取消模型加载")
+
+            # ==================================================================
+            # Phase 1 (GPU_LOCK 之外): 批量云盘直拉预热 + 完整性校验 + 配置/引擎缓存恢复
+            # ==================================================================
             if pipeline_arch == "minimax_h3":
                 from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline, ModelConfig
 
                 _trim_linux_cpu_heap()
-                total_ram_gb, avail_ram_gb = _get_system_ram_gb()
-                cpu_fast_vram_config = {
-                    "offload_dtype": torch.bfloat16,
-                    "offload_device": "cpu",
-                    "onload_dtype": torch.bfloat16,
-                    "onload_device": "cpu",
-                    "preparing_dtype": torch.bfloat16,
-                    "preparing_device": "cuda",
-                    "computation_dtype": torch.bfloat16,
-                    "computation_device": "cuda",
-                }
-
-                te_rel_names = [f"FL2VA/text_encoder/model-{i:05d}-of-00014.safetensors" for i in range(1, 15)]
                 dit_rel_names = [f"FL2VA/transformer/model-{i:05d}-of-00013.safetensors" for i in range(1, 14)]
+                vae_rel_names = ["FL2VA/video_vae/source/model.safetensors", "FL2VA/audio_vae/model.safetensors"]
+                te_rel_names = [f"FL2VA/text_encoder/model-{i:05d}-of-00014.safetensors" for i in range(1, 15)]
+                all_rel_names = dit_rel_names + vae_rel_names + te_rel_names
 
-                MODEL_DOWNLOAD_STATE["progress"] = 0.22
-                MODEL_DOWNLOAD_STATE["message"] = "正在映射 MiniMax-H3 BF16 多模态编码器权重 (14 分片)..."
-                te_paths = [_resolve_and_stage_model_file(target_id, fn) for fn in te_rel_names]
-
-                MODEL_DOWNLOAD_STATE["progress"] = 0.42
-                MODEL_DOWNLOAD_STATE["message"] = "正在映射 MiniMax-H3 BF16 33B DiT 主干权重 (13 分片)..."
-                dit_paths = [_resolve_and_stage_model_file(target_id, fn) for fn in dit_rel_names]
-
-                MODEL_DOWNLOAD_STATE["progress"] = 0.58
-                MODEL_DOWNLOAD_STATE["message"] = "正在映射 3D 视频 VAE 与 32kHz 立体声 VAE 权重..."
-                vvae_path = _resolve_and_stage_model_file(
-                    target_id, "FL2VA/video_vae/source/model.safetensors"
+                MODEL_DOWNLOAD_STATE["progress"] = 0.14
+                MODEL_DOWNLOAD_STATE["message"] = "正在检索 MiniMax-H3 BF16 全部分片并批量预热至本地高速存储..."
+                staged_all = _resolve_and_stage_model_files_batch(
+                    target_id,
+                    all_rel_names,
+                    "MiniMax-H3 (33B DiT + 32B 编码器 + VAE)",
+                    prog_start=0.14,
+                    prog_end=0.64,
                 )
-                avae_path = _resolve_and_stage_model_file(
-                    target_id, "FL2VA/audio_vae/model.safetensors"
+                h3_proc_cfg = _ensure_diffsynth_subconfig_cached(
+                    ModelConfig,
+                    target_id,
+                    repo_id or "MiniMaxAI/MiniMax-H3",
+                    "FL2VA/processor/",
                 )
-
-                # 基于分片映射完成后的真实可用系统内存自适应选择热备策略（严守 >=24GB CPU 内存安全余量，杜绝 /dev/shm + 匿名内存叠加触发 Cgroup OOM）：
-                # - Tier 1 (如 G4 176GB RAM, 可用 >=148GB)：text_encoder(62.1GB) + dit(61.7GB) 双主干常驻系统内存，PCIe 极速互换 (~4-6s)！
-                # - Tier 2 (可用 88~148GB RAM)：text_encoder(62.1GB) 常驻系统内存 (~4-6s 极速解析提示词)，dit 顺序缓存至本地高速 NVMe！
-                # - Tier 3 (低内存机型 <88GB RAM)：保持磁盘按需映射，若本地 NVMe 空间充裕则脱离慢速云盘 FUSE。
-                total_ram_gb, avail_ram_gb = _get_system_ram_gb()
-                ram_residency_tag = ""
-                if avail_ram_gb >= 148.0:
-                    te_cfg = cpu_fast_vram_config
-                    dit_cfg = cpu_fast_vram_config
-                    vae_cfg = cpu_fast_vram_config
-                    ram_residency_tag = "双主干内存热备"
-                    print(
-                        f"⚡ [G4 大内存热备] 检测到充裕系统内存 ({avail_ram_gb:.1f}/{total_ram_gb:.1f} GB)，"
-                        "已启用 32B 文本编码器 + 33B DiT 双主干 DDR5 内存常驻热备（阶段切换仅需 ~5 秒）！"
-                    )
-                    MODEL_DOWNLOAD_STATE["progress"] = 0.68
-                    MODEL_DOWNLOAD_STATE["message"] = (
-                        f"正在将 MiniMax-H3 预装载至 {total_ram_gb:.0f}GB 高速系统内存热备池（首次载入后换提示词仅需 ~5 秒）..."
-                    )
-                elif avail_ram_gb >= 88.0:
-                    te_cfg = cpu_fast_vram_config
-                    dit_paths = _stage_model_files_to_local_nvme(
-                        target_id, dit_paths, dit_rel_names, "MiniMax-H3 33B DiT 主干"
-                    )
-                    dit_cfg = vram_config
-                    vae_cfg = cpu_fast_vram_config
-                    ram_residency_tag = "编码器内存热备"
-                    print(
-                        f"⚡ [混合内存热备] 系统可用内存 {avail_ram_gb:.1f}/{total_ram_gb:.1f} GB，"
-                        "已将 32B 文本编码器锁入系统内存热备（换提示词 ~5 秒极速换入），DiT 走本地高速存储！"
-                    )
-                    MODEL_DOWNLOAD_STATE["progress"] = 0.68
-                    MODEL_DOWNLOAD_STATE["message"] = (
-                        "正在将 32B 文本编码器装载至系统内存热备池（后续解析新提示词仅需 ~5 秒）..."
-                    )
-                else:
-                    te_paths = _stage_model_files_to_local_nvme(
-                        target_id, te_paths, te_rel_names, "MiniMax-H3 多模态编码器"
-                    )
-                    dit_paths = _stage_model_files_to_local_nvme(
-                        target_id, dit_paths, dit_rel_names, "MiniMax-H3 33B DiT 主干"
-                    )
-                    te_cfg = vram_config
-                    dit_cfg = vram_config
-                    vae_cfg = vram_config
-                    MODEL_DOWNLOAD_STATE["progress"] = 0.72
-                    MODEL_DOWNLOAD_STATE["message"] = "正在构建 MiniMax-H3 BF16 原生 GPU 计算图与 Processor..."
-
-                new_pipe = MiniMaxH3Pipeline.from_pretrained(
-                    torch_dtype=torch.bfloat16,
-                    device="cuda",
-                    model_configs=[
-                        ModelConfig(path=te_paths, **te_cfg),
-                        ModelConfig(path=dit_paths, **dit_cfg),
-                        ModelConfig(path=vvae_path, **vae_cfg),
-                        ModelConfig(path=avae_path, **vae_cfg),
-                    ],
-                    processor_config=ModelConfig(
-                        model_id=repo_id or "MiniMaxAI/MiniMax-H3",
-                        origin_file_pattern="FL2VA/processor/",
-                        download_source="huggingface",
-                    ),
-                    vram_limit=vram_limit,
-                )
-                mode_label = f"{spec['name']} · BF16 原生"
-                residency_tag = _enable_high_vram_optimizations(
-                    new_pipe,
-                    total_vram_gb=total_vram_gb,
-                    preload_vram=True,
-                    skip_preload_attrs=("dit",) if free_before_gb >= 76.0 else ("text_encoder", "dit"),
-                )
-                tags = [t for t in (ram_residency_tag, residency_tag) if t]
-                if tags:
-                    mode_label = f"{mode_label} · {' / '.join(tags)}"
+                staged_ctx = {
+                    "MiniMaxH3Pipeline": MiniMaxH3Pipeline,
+                    "ModelConfig": ModelConfig,
+                    "dit_paths": staged_all[:13],
+                    "vvae_path": staged_all[13],
+                    "avae_path": staged_all[14],
+                    "te_paths": staged_all[15:],
+                    "proc_cfg": h3_proc_cfg,
+                }
 
             elif pipeline_arch == "qwen_image_21":
                 from diffsynth.pipelines.qwen_image_21 import QwenImage21Pipeline, ModelConfig
-                MODEL_DOWNLOAD_STATE["progress"] = 0.45
-                MODEL_DOWNLOAD_STATE["message"] = f"正在映射 {spec['name']} 权重并构建 GPU 管线..."
-                dit_paths = [
-                    _resolve_and_stage_model_file(target_id, f"transformer/diffusion_pytorch_model-{i:05d}-of-00002.safetensors")
-                    for i in range(1, 3)
-                ]
-                te_paths = [
-                    _resolve_and_stage_model_file(target_id, f"text_encoder/model-{i:05d}-of-00004.safetensors")
-                    for i in range(1, 5)
-                ]
-                vae_path = _resolve_and_stage_model_file(target_id, "vae/diffusion_pytorch_model.safetensors")
-                new_pipe = QwenImage21Pipeline.from_pretrained(
-                    torch_dtype=torch.bfloat16,
-                    device="cuda",
-                    model_configs=[
-                        ModelConfig(path=dit_paths, **vram_config),
-                        ModelConfig(path=te_paths, **vram_config),
-                        ModelConfig(path=vae_path, **vram_config),
-                    ],
-                    processor_config=ModelConfig(
-                        model_id=repo_id or "Qwen/Qwen-Image-2.1",
-                        origin_file_pattern="processor/",
-                        download_source="huggingface",
-                    ),
-                    vram_limit=vram_limit,
+
+                dit_rels = [f"transformer/diffusion_pytorch_model-{i:05d}-of-00002.safetensors" for i in range(1, 3)]
+                te_rels = [f"text_encoder/model-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+                vae_rels = ["vae/diffusion_pytorch_model.safetensors"]
+                MODEL_DOWNLOAD_STATE["progress"] = 0.14
+                MODEL_DOWNLOAD_STATE["message"] = f"正在批量高速预热 {spec['name']} 权重分片..."
+                staged_all = _resolve_and_stage_model_files_batch(
+                    target_id,
+                    dit_rels + te_rels + vae_rels,
+                    spec["name"],
+                    prog_start=0.14,
+                    prog_end=0.58,
                 )
-                _enable_high_vram_optimizations(new_pipe, total_vram_gb=total_vram_gb, preload_vram=True)
-                mode_label = f"{spec['name']} · BF16"
+                qimg_proc_cfg = _ensure_diffsynth_subconfig_cached(
+                    ModelConfig,
+                    target_id,
+                    repo_id or "Qwen/Qwen-Image-2.1",
+                    "processor/",
+                )
+                staged_ctx = {
+                    "QwenImage21Pipeline": QwenImage21Pipeline,
+                    "ModelConfig": ModelConfig,
+                    "dit_paths": staged_all[:2],
+                    "te_paths": staged_all[2:6],
+                    "vae_path": staged_all[6],
+                    "proc_cfg": qimg_proc_cfg,
+                }
 
             elif pipeline_arch == "z_image_turbo":
                 from diffsynth.pipelines.z_image import ZImagePipeline, ModelConfig
-                MODEL_DOWNLOAD_STATE["progress"] = 0.45
-                MODEL_DOWNLOAD_STATE["message"] = f"正在映射 {spec['name']} 权重并构建 8 步极速生图管线..."
-                dit_paths = [
-                    _resolve_and_stage_model_file(target_id, f"transformer/diffusion_pytorch_model-{i:05d}-of-00003.safetensors")
-                    for i in range(1, 4)
-                ]
-                te_paths = [
-                    _resolve_and_stage_model_file(target_id, f"text_encoder/model-{i:05d}-of-00003.safetensors")
-                    for i in range(1, 4)
-                ]
-                vae_path = _resolve_and_stage_model_file(target_id, "vae/diffusion_pytorch_model.safetensors")
-                new_pipe = ZImagePipeline.from_pretrained(
-                    torch_dtype=torch.bfloat16,
-                    device="cuda",
-                    model_configs=[
-                        ModelConfig(path=dit_paths, **vram_config),
-                        ModelConfig(path=te_paths, **vram_config),
-                        ModelConfig(path=vae_path, **vram_config),
-                    ],
-                    tokenizer_config=ModelConfig(
-                        model_id=repo_id or "Tongyi-MAI/Z-Image-Turbo",
-                        origin_file_pattern="tokenizer/",
-                        download_source="huggingface",
-                    ),
-                    vram_limit=vram_limit,
+
+                dit_rels = [f"transformer/diffusion_pytorch_model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+                te_rels = [f"text_encoder/model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+                vae_rels = ["vae/diffusion_pytorch_model.safetensors"]
+                MODEL_DOWNLOAD_STATE["progress"] = 0.14
+                MODEL_DOWNLOAD_STATE["message"] = f"正在批量高速预热 {spec['name']} 权重分片..."
+                staged_all = _resolve_and_stage_model_files_batch(
+                    target_id,
+                    dit_rels + te_rels + vae_rels,
+                    spec["name"],
+                    prog_start=0.14,
+                    prog_end=0.58,
                 )
-                _enable_high_vram_optimizations(new_pipe, total_vram_gb=total_vram_gb, preload_vram=True)
-                mode_label = f"{spec['name']} · 8步极速 BF16"
+                zt_tok_cfg = _ensure_diffsynth_subconfig_cached(
+                    ModelConfig,
+                    target_id,
+                    repo_id or "Tongyi-MAI/Z-Image-Turbo",
+                    "tokenizer/",
+                )
+                staged_ctx = {
+                    "ZImagePipeline": ZImagePipeline,
+                    "ModelConfig": ModelConfig,
+                    "dit_paths": staged_all[:3],
+                    "te_paths": staged_all[3:6],
+                    "vae_path": staged_all[6],
+                    "tok_cfg": zt_tok_cfg,
+                }
 
             elif pipeline_arch == "minimax_h3_image":
-                new_pipe, mode_label = load_minimax_h3_image_pipeline(
+                staged_ctx = _prepare_minimax_h3_image_staged_ctx(
                     target_id=target_id,
-                    spec=spec,
-                    total_vram_gb=total_vram_gb,
-                    free_before_gb=free_before_gb,
+                    repo_id=repo_id or "MiniMaxAI/MiniMax-H3-Image",
                     hf_token=hf_token,
                 )
 
             elif pipeline_arch == "diffusers_image":
-                MODEL_DOWNLOAD_STATE["progress"] = 0.45
-                MODEL_DOWNLOAD_STATE["message"] = f"正在使用 Diffusers 装载自定义图像模型 {spec['name']}..."
+                MODEL_DOWNLOAD_STATE["progress"] = 0.16
+                MODEL_DOWNLOAD_STATE["message"] = f"正在高速预热自定义图像模型 {spec['name']}..."
                 first_rel = spec["files"][0][0] if spec.get("files") else ""
                 first_existing = _find_existing_model_file(target_id, first_rel) if first_rel else None
                 model_dir = os.path.dirname(first_existing) if first_existing else _get_model_dirs(target_id)[2]
                 if "/" in first_rel and first_existing:
-                    # 若分片在子目录 (如 transformer/xxx.safetensors)，取顶层模型目录
                     sub_depth = len(first_rel.split("/")) - 1
                     for _ in range(sub_depth):
                         model_dir = os.path.dirname(model_dir)
-                from diffusers import AutoPipelineForText2Image, DiffusionPipeline
-                try:
-                    new_pipe = AutoPipelineForText2Image.from_pretrained(
-                        model_dir if os.path.exists(os.path.join(model_dir, "model_index.json")) else repo_id,
-                        torch_dtype=torch.bfloat16,
-                    ).to("cuda")
-                except Exception:
-                    new_pipe = DiffusionPipeline.from_pretrained(
-                        model_dir if os.path.exists(os.path.join(model_dir, "model_index.json")) else repo_id,
-                        torch_dtype=torch.bfloat16,
-                    ).to("cuda")
-                mode_label = f"{spec['name']} · Diffusers BF16"
+                model_dir = _stage_model_dir_from_drive_if_needed(
+                    target_id, spec, model_dir, prog_start=0.16, prog_end=0.55
+                )
+                staged_ctx = {"model_dir": model_dir}
 
             elif pipeline_arch in ("qwen38_27b", "transformers"):
-                if target_id == "qwen38_27b" and free_before_gb < 49.0:
-                    raise RuntimeError(
-                        f"当前 GPU 可用显存 ({free_before_gb:.1f} GB / 总计 {total_vram_gb:.1f} GB) 不足以加载 "
-                        f"Qwen3.8-27B BF16 原生权重（需约 52 GB 显存，推荐 A100 80GB）。"
-                        f"若在 L4 (24GB) 或中低显存运行，请在模型中心选择独立的「Qwen3.8-27B-GGUF (UD-Q4_K_M)」量化版！"
-                    )
-
-                MODEL_DOWNLOAD_STATE["progress"] = 0.30
+                MODEL_DOWNLOAD_STATE["progress"] = 0.16
                 MODEL_DOWNLOAD_STATE["message"] = (
-                    f"正在装载 {spec['name']} Transformers 原生权重 (上下文上限 {ctx_len // 1024}K)..."
+                    f"正在批量预热 {spec['name']} Transformers 权重 (上下文上限 {ctx_len // 1024}K)..."
                 )
                 first_rel = spec["files"][0][0] if spec.get("files") else "model-00001-of-00018.safetensors"
                 first_shard = _find_existing_model_file(target_id, first_rel)
                 model_dir = os.path.dirname(first_shard) if first_shard else _get_model_dirs(target_id)[2]
-
-                # 确保配置文件在同一目录中完备
+                model_dir = _stage_model_dir_from_drive_if_needed(
+                    target_id, spec, model_dir, prog_start=0.16, prog_end=0.55
+                )
                 if not os.path.exists(os.path.join(model_dir, "config.json")):
                     from huggingface_hub import snapshot_download
                     snapshot_download(
@@ -5107,6 +6687,8 @@ def load_model_to_vram_core(
                         local_dir=model_dir,
                         ignore_patterns=["*.safetensors", "*.bin", "*.pth", "*.gguf", "*.pt"],
                     )
+                    if DRIVE_MOUNTED:
+                        _mirror_lightweight_configs_to_drive(model_dir, _get_model_dirs(target_id)[2])
 
                 if not os.path.exists(os.path.join(model_dir, "config.json")):
                     raise RuntimeError(
@@ -5114,103 +6696,21 @@ def load_model_to_vram_core(
                         f"仅包含独立权重分片（如 3D 重建 / 专用 SDK / ComfyUI 单体组件），无法作为对话或视觉大模型直接加载。"
                         f"请选用 GGUF 量化模型、含 config.json 的标准 Transformers 模型，或在 ComfyUI 工作台中使用单体权重。"
                     )
-
-                def _load_transformers_llm():
-                    _ensure_torchaudio_compatible()
-                    _ensure_qwen_fast_kernels()
-                    from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToText, AutoModelForCausalLM
-
-                    def _load_tok():
-                        try:
-                            return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-                        except Exception:
-                            return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, use_fast=False)
-
-                    try:
-                        processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
-                        if not hasattr(processor, "tokenizer"):
-                            tok = _load_tok()
-                            processor = _CausalLMProcessorAdapter(tok)
-                    except Exception:
-                        tok = _load_tok()
-                        processor = _CausalLMProcessorAdapter(tok)
-
-                    try:
-                        mdl = AutoModelForImageTextToText.from_pretrained(
-                            model_dir,
-                            dtype=torch.bfloat16,
-                            attn_implementation="sdpa",
-                            device_map="cuda",
-                            trust_remote_code=True,
-                        )
-                    except Exception:
-                        mdl = AutoModelForCausalLM.from_pretrained(
-                            model_dir,
-                            torch_dtype=torch.bfloat16,
-                            attn_implementation="sdpa",
-                            device_map="auto",
-                            trust_remote_code=True,
-                        )
-                    mode_tag = f"{spec['name']} · BF16 原生 · {ctx_len // 1024}K"
-                    mdl.eval()
-                    try:
-                        _optimize_qwen35_for_fast_inference(mdl, max_context_len=ctx_len)
-                    except Exception:
-                        pass
-                    return mdl, processor, mode_tag
-
-                try:
-                    mdl, proc, mode_tag = _load_transformers_llm()
-                except (KeyError, ValueError, ImportError) as up_e:
-                    print(f"检测到分词器或 transformers 组件缺失 ({up_e})，正在自动升级 transformers 及分词器依赖...")
-                    subprocess.check_call(
-                        [
-                            sys.executable,
-                            "-m",
-                            "pip",
-                            "install",
-                            "-q",
-                            "-U",
-                            "transformers",
-                            "accelerate",
-                            "qwen-vl-utils",
-                            "sentencepiece",
-                            "tiktoken",
-                            "protobuf",
-                            "blobfile",
-                        ]
-                    )
-                    import importlib
-                    import transformers
-                    importlib.reload(transformers)
-                    mdl, proc, mode_tag = _load_transformers_llm()
-
-                new_llm = {
-                    "backend": "transformers",
-                    "model": mdl,
-                    "processor": proc,
-                    "model_id": target_id,
-                    "model_name": spec["name"],
-                    "context_length": ctx_len,
-                }
-                mode_label = mode_tag
+                staged_ctx = {"model_dir": model_dir}
 
             elif pipeline_arch in ("qwen38_27b_gguf", "gguf"):
-                MODEL_DOWNLOAD_STATE["progress"] = 0.25
-                MODEL_DOWNLOAD_STATE["message"] = f"正在预热 {spec['name']} GGUF 权重并启动 llama.cpp CUDA 引擎..."
+                MODEL_DOWNLOAD_STATE["progress"] = 0.15
+                MODEL_DOWNLOAD_STATE["message"] = f"正在批量预热 {spec['name']} GGUF 权重与 CUDA 引擎..."
                 if target_id == "qwen38_27b_gguf":
-                    gguf_path = _resolve_and_stage_model_file("qwen38_27b_gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf")
-                    mmproj_path = _resolve_and_stage_model_file("qwen38_27b_gguf", "mmproj-F16.gguf")
-
                     mtp_rel = "MTP/mtp-Qwen3.8-27B-Q4_0.gguf"
-                    mtp_path: Optional[str] = None
-                    try:
-                        if not _find_existing_model_file("qwen38_27b_gguf", mtp_rel):
-                            MODEL_DOWNLOAD_STATE["progress"] = 0.38
+                    has_mtp = bool(_find_existing_model_file("qwen38_27b_gguf", mtp_rel))
+                    if not has_mtp:
+                        try:
+                            MODEL_DOWNLOAD_STATE["progress"] = 0.20
                             MODEL_DOWNLOAD_STATE["message"] = "正在自动补齐 Unsloth MTP 投机解码加速头 (1.31 GB)..."
                             print("[GGUF 引擎] 检测到尚未缓存 MTP 投机解码权重，正在 8 路并发极速补齐...")
                             ram_d, nvme_d, drive_d = _get_model_dirs("qwen38_27b_gguf")
-                            dl_dir = ram_d if ram_d else (drive_d if DRIVE_MOUNTED else nvme_d)
+                            dl_dir = ram_d if ram_d else nvme_d
                             os.makedirs(dl_dir, exist_ok=True)
                             dl_mtp = fast_parallel_hf_download(
                                 repo_id="unsloth/Qwen3.8-27B-GGUF",
@@ -5219,74 +6719,430 @@ def load_model_to_vram_core(
                                 hf_token=os.environ.get("HF_TOKEN", ""),
                                 num_connections=8,
                             )
-                            if DRIVE_MOUNTED and dl_dir != drive_d:
+                            has_mtp = os.path.isfile(dl_mtp)
+                            if has_mtp and DRIVE_MOUNTED and dl_dir != drive_d:
                                 threading.Thread(
                                     target=_async_backup_to_drive,
                                     args=(dl_mtp, drive_d, mtp_rel),
                                     daemon=True,
                                 ).start()
-                        mtp_path = _resolve_and_stage_model_file("qwen38_27b_gguf", mtp_rel)
-                    except Exception as mtp_e:
-                        print(f"[GGUF 引擎] MTP 投机权重获取跳过，将以标准模式启动: {mtp_e}")
-                        mtp_path = None
+                        except Exception as mtp_e:
+                            print(f"[GGUF 引擎] MTP 投机权重获取跳过，将以标准模式启动: {mtp_e}")
+                            has_mtp = False
+
+                    batch_rels = ["Qwen3.8-27B-UD-Q4_K_M.gguf", "mmproj-F16.gguf"]
+                    if has_mtp:
+                        batch_rels.append(mtp_rel)
+                    staged_ggufs = _resolve_and_stage_model_files_batch(
+                        "qwen38_27b_gguf",
+                        batch_rels,
+                        spec["name"],
+                        prog_start=0.15,
+                        prog_end=0.46,
+                    )
+                    gguf_path = staged_ggufs[0]
+                    mmproj_path = staged_ggufs[1]
+                    mtp_path = staged_ggufs[2] if len(staged_ggufs) > 2 else None
                 else:
                     all_gguf_rels = [fn for fn, _ in spec.get("files", []) if fn.lower().endswith(".gguf")]
                     mmproj_rels = [fn for fn in all_gguf_rels if "mmproj" in fn.lower()]
-                    mtp_rels = [fn for fn in all_gguf_rels if ("/mtp" in fn.lower() or os.path.basename(fn.lower()).startswith("mtp"))]
+                    mtp_rels = [
+                        fn for fn in all_gguf_rels
+                        if ("/mtp" in fn.lower() or os.path.basename(fn.lower()).startswith("mtp"))
+                    ]
                     main_rels = sorted([fn for fn in all_gguf_rels if fn not in mmproj_rels and fn not in mtp_rels])
                     if not main_rels:
                         raise RuntimeError(f"未在 {spec['name']} 中找到主 GGUF 权重文件")
-                    staged_mains = [_resolve_and_stage_model_file(target_id, fn) for fn in main_rels]
-                    gguf_path = staged_mains[0]
-                    mmproj_path = _resolve_and_stage_model_file(target_id, mmproj_rels[0]) if mmproj_rels else None
-                    mtp_path = _resolve_and_stage_model_file(target_id, mtp_rels[0]) if mtp_rels else None
+                    batch_rels = main_rels + mmproj_rels[:1] + mtp_rels[:1]
+                    staged_ggufs = _resolve_and_stage_model_files_batch(
+                        target_id,
+                        batch_rels,
+                        spec["name"],
+                        prog_start=0.15,
+                        prog_end=0.46,
+                    )
+                    gguf_path = staged_ggufs[0]
+                    idx_offset = len(main_rels)
+                    mmproj_path = staged_ggufs[idx_offset] if mmproj_rels else None
+                    if mmproj_rels:
+                        idx_offset += 1
+                    mtp_path = staged_ggufs[idx_offset] if mtp_rels else None
 
-                new_llm = _start_qwen_gguf_server(
-                    gguf_path=gguf_path,
-                    mmproj_path=mmproj_path,
-                    ctx_len=ctx_len,
-                    cur_free_gb=free_before_gb,
-                    mtp_path=mtp_path,
-                    model_id=target_id,
-                    model_name=spec["name"],
-                    total_weights_gb=approx_gb,
-                )
-                mode_label = new_llm["mode_label"]
+                MODEL_DOWNLOAD_STATE["progress"] = 0.48
+                prebuilt_llama = _ensure_llama_server_binary()
+                staged_ctx = {
+                    "gguf_path": gguf_path,
+                    "mmproj_path": mmproj_path,
+                    "mtp_path": mtp_path,
+                    "prebuilt_llama": prebuilt_llama,
+                }
 
-            free_after_gb = torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3)
-            vram_delta_gb = round(max(0.5, free_before_gb - free_after_gb), 1)
+            if LOAD_CANCEL_EVENT.is_set():
+                raise GenerationAbortedError("已取消模型加载")
 
-            LOADED_RUNTIMES[target_id] = {
-                "model_id": target_id,
-                "name": spec["name"],
-                "modality": spec["modality"],
-                "mode_label": mode_label,
-                "pipeline": new_pipe,
-                "llm_bundle": new_llm,
-                "vram_gb": vram_delta_gb,
-                "loaded_at": time.time(),
-            }
-            _sync_legacy_globals()
+            # 非 MiniMax-H3-Image 模型在进入 GPU_LOCK 前即释放云盘与 Stage 锁，彻底解耦磁盘/网络 I/O 与 GPU 推理
+            if pipeline_arch != "minimax_h3_image":
+                stage_stack.close()
 
-            elapsed_s = round(time.time() - t_start, 1)
-            MODEL_DOWNLOAD_STATE["progress"] = 1.0
-            co_count = len(LOADED_RUNTIMES)
-            evict_tip = f"（因显存上限已自动腾退 {', '.join(evicted_names)}）" if evicted_names else ""
-            co_tip = f" | 当前共 {co_count} 个模型同时常驻显存，切换 0 等待" if co_count > 1 else ""
-            msg = f"{spec['name']} 已装载至显存 ({mode_label}，约 {vram_delta_gb}GB，耗时 {elapsed_s}s){co_tip}！{evict_tip}{auto_switched_notice}"
-            MODEL_DOWNLOAD_STATE["message"] = msg
-            print(msg)
-            return True, msg
+            # ==================================================================
+            # Phase 2 (GPU_LOCK 内): 腾退不足显存并装载至 GPU
+            # ==================================================================
+            with GPU_LOCK:
+                if LOAD_CANCEL_EVENT.is_set():
+                    raise GenerationAbortedError("已取消模型加载")
 
-        except Exception as e:
-            _sync_legacy_globals()
-            err = f"加载 {spec['name']} 至显存失败: {str(e)}"
-            MODEL_DOWNLOAD_STATE["message"] = err
-            print(err)
-            return False, err
-        finally:
-            MODEL_DOWNLOAD_STATE["is_loading_vram"] = False
-            touch_activity()
+                if torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3) < required_free_gb and COMFYUI_STATE.get("is_running"):
+                    free_comfyui_vram_core()
+                evicted_names.extend(_ensure_vram_for_new_model_locked(target_id, required_free_gb))
+                free_before_gb = torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3)
+
+                vram_config = {
+                    "offload_dtype": "disk",
+                    "offload_device": "disk",
+                    "onload_dtype": "disk",
+                    "onload_device": "disk",
+                    "preparing_dtype": torch.bfloat16,
+                    "preparing_device": "cuda",
+                    "computation_dtype": torch.bfloat16,
+                    "computation_device": "cuda",
+                }
+
+                new_pipe = None
+                new_llm = None
+                mode_label = spec["name"]
+
+                if pipeline_arch == "minimax_h3":
+                    MiniMaxH3Pipeline = staged_ctx["MiniMaxH3Pipeline"]
+                    ModelConfig = staged_ctx["ModelConfig"]
+                    dit_paths = staged_ctx["dit_paths"]
+                    vvae_path = staged_ctx["vvae_path"]
+                    avae_path = staged_ctx["avae_path"]
+                    te_paths = staged_ctx["te_paths"]
+                    h3_proc_cfg = staged_ctx["proc_cfg"]
+
+                    _trim_linux_cpu_heap()
+                    cpu_fast_vram_config = {
+                        "offload_dtype": torch.bfloat16,
+                        "offload_device": "cpu",
+                        "onload_dtype": torch.bfloat16,
+                        "onload_device": "cpu",
+                        "preparing_dtype": torch.bfloat16,
+                        "preparing_device": "cuda",
+                        "computation_dtype": torch.bfloat16,
+                        "computation_device": "cuda",
+                    }
+
+                    total_ram_gb, avail_ram_gb = _get_system_ram_gb()
+                    ram_residency_tag = ""
+                    if avail_ram_gb >= 148.0:
+                        te_cfg = cpu_fast_vram_config
+                        dit_cfg = cpu_fast_vram_config
+                        vae_cfg = cpu_fast_vram_config
+                        ram_residency_tag = "双主干内存热备"
+                        print(
+                            f"⚡ [G4 大内存热备] 检测到充裕系统内存 ({avail_ram_gb:.1f}/{total_ram_gb:.1f} GB)，"
+                            "已启用 32B 文本编码器 + 33B DiT 双主干 DDR5 内存常驻热备（阶段切换仅需 ~5 秒）！"
+                        )
+                        MODEL_DOWNLOAD_STATE["progress"] = 0.68
+                        MODEL_DOWNLOAD_STATE["message"] = (
+                            f"正在将 MiniMax-H3 预装载至 {total_ram_gb:.0f}GB 高速系统内存热备池（首次载入后换提示词仅需 ~5 秒）..."
+                        )
+                    elif avail_ram_gb >= 88.0:
+                        te_cfg = cpu_fast_vram_config
+                        dit_cfg = vram_config
+                        vae_cfg = cpu_fast_vram_config
+                        ram_residency_tag = "编码器内存热备"
+                        print(
+                            f"⚡ [混合内存热备] 系统可用内存 {avail_ram_gb:.1f}/{total_ram_gb:.1f} GB，"
+                            "已将 32B 文本编码器锁入系统内存热备（换提示词 ~5 秒极速换入），DiT 走本地高速存储！"
+                        )
+                        MODEL_DOWNLOAD_STATE["progress"] = 0.68
+                        MODEL_DOWNLOAD_STATE["message"] = (
+                            "正在将 32B 文本编码器装载至系统内存热备池（后续解析新提示词仅需 ~5 秒）..."
+                        )
+                    else:
+                        te_cfg = vram_config
+                        dit_cfg = vram_config
+                        vae_cfg = vram_config
+                        MODEL_DOWNLOAD_STATE["progress"] = 0.72
+                        MODEL_DOWNLOAD_STATE["message"] = "正在构建 MiniMax-H3 BF16 原生 GPU 计算图与 Processor..."
+
+                    new_pipe = MiniMaxH3Pipeline.from_pretrained(
+                        torch_dtype=torch.bfloat16,
+                        device="cuda",
+                        model_configs=[
+                            ModelConfig(path=te_paths, **te_cfg),
+                            ModelConfig(path=dit_paths, **dit_cfg),
+                            ModelConfig(path=vvae_path, **vae_cfg),
+                            ModelConfig(path=avae_path, **vae_cfg),
+                        ],
+                        processor_config=h3_proc_cfg,
+                        vram_limit=vram_limit,
+                    )
+                    mode_label = f"{spec['name']} · BF16 原生"
+                    residency_tag = _enable_high_vram_optimizations(
+                        new_pipe,
+                        total_vram_gb=total_vram_gb,
+                        preload_vram=True,
+                        skip_preload_attrs=("dit",) if free_before_gb >= 76.0 else ("text_encoder", "dit"),
+                    )
+                    tags = [t for t in (ram_residency_tag, residency_tag) if t]
+                    if tags:
+                        mode_label = f"{mode_label} · {' / '.join(tags)}"
+
+                elif pipeline_arch == "qwen_image_21":
+                    QwenImage21Pipeline = staged_ctx["QwenImage21Pipeline"]
+                    ModelConfig = staged_ctx["ModelConfig"]
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.65
+                    MODEL_DOWNLOAD_STATE["message"] = f"正在装载 {spec['name']} 权重至 GPU 显存..."
+                    new_pipe = QwenImage21Pipeline.from_pretrained(
+                        torch_dtype=torch.bfloat16,
+                        device="cuda",
+                        model_configs=[
+                            ModelConfig(path=staged_ctx["dit_paths"], **vram_config),
+                            ModelConfig(path=staged_ctx["te_paths"], **vram_config),
+                            ModelConfig(path=staged_ctx["vae_path"], **vram_config),
+                        ],
+                        processor_config=staged_ctx["proc_cfg"],
+                        vram_limit=vram_limit,
+                    )
+                    _enable_high_vram_optimizations(new_pipe, total_vram_gb=total_vram_gb, preload_vram=True)
+                    mode_label = f"{spec['name']} · BF16"
+
+                elif pipeline_arch == "z_image_turbo":
+                    ZImagePipeline = staged_ctx["ZImagePipeline"]
+                    ModelConfig = staged_ctx["ModelConfig"]
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.65
+                    MODEL_DOWNLOAD_STATE["message"] = f"正在装载 {spec['name']} 权重至 GPU 显存..."
+                    new_pipe = ZImagePipeline.from_pretrained(
+                        torch_dtype=torch.bfloat16,
+                        device="cuda",
+                        model_configs=[
+                            ModelConfig(path=staged_ctx["dit_paths"], **vram_config),
+                            ModelConfig(path=staged_ctx["te_paths"], **vram_config),
+                            ModelConfig(path=staged_ctx["vae_path"], **vram_config),
+                        ],
+                        tokenizer_config=staged_ctx["tok_cfg"],
+                        vram_limit=vram_limit,
+                    )
+                    _enable_high_vram_optimizations(new_pipe, total_vram_gb=total_vram_gb, preload_vram=True)
+                    mode_label = f"{spec['name']} · 8步极速 BF16"
+
+                elif pipeline_arch == "minimax_h3_image":
+                    new_pipe, mode_label = _finish_minimax_h3_image_pipeline_locked(
+                        ctx=staged_ctx,
+                        target_id=target_id,
+                        spec=spec,
+                        total_vram_gb=total_vram_gb,
+                    )
+
+                elif pipeline_arch == "diffusers_image":
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.65
+                    MODEL_DOWNLOAD_STATE["message"] = f"正在使用 Diffusers 装载自定义图像模型 {spec['name']}..."
+                    model_dir = staged_ctx["model_dir"]
+                    from diffusers import AutoPipelineForText2Image, DiffusionPipeline
+                    has_st = any(fn.lower().endswith(".safetensors") for fn, _ in (spec.get("files") or []))
+                    load_src = model_dir if os.path.exists(os.path.join(model_dir, "model_index.json")) else repo_id
+                    load_kw: Dict[str, Any] = {"torch_dtype": torch.bfloat16}
+                    if has_st:
+                        load_kw["use_safetensors"] = True
+                    try:
+                        new_pipe = AutoPipelineForText2Image.from_pretrained(load_src, **load_kw).to("cuda")
+                    except Exception:
+                        try:
+                            new_pipe = DiffusionPipeline.from_pretrained(load_src, **load_kw).to("cuda")
+                        except Exception:
+                            load_kw.pop("use_safetensors", None)
+                            try:
+                                new_pipe = AutoPipelineForText2Image.from_pretrained(load_src, **load_kw).to("cuda")
+                            except Exception:
+                                new_pipe = DiffusionPipeline.from_pretrained(load_src, **load_kw).to("cuda")
+                    mode_label = f"{spec['name']} · Diffusers BF16"
+
+                elif pipeline_arch in ("qwen38_27b", "transformers"):
+                    if target_id == "qwen38_27b" and free_before_gb < 49.0:
+                        raise RuntimeError(
+                            f"当前 GPU 可用显存 ({free_before_gb:.1f} GB / 总计 {total_vram_gb:.1f} GB) 不足以加载 "
+                            f"Qwen3.8-27B BF16 原生权重（需约 52 GB 显存，推荐 A100 80GB）。"
+                            f"若在 L4 (24GB) 或中低显存运行，请在模型中心选择独立的「Qwen3.8-27B-GGUF (UD-Q4_K_M)」量化版！"
+                        )
+
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.65
+                    MODEL_DOWNLOAD_STATE["message"] = (
+                        f"正在装载 {spec['name']} Transformers 原生权重至 GPU (上下文上限 {ctx_len // 1024}K)..."
+                    )
+                    model_dir = staged_ctx["model_dir"]
+                    has_st = any(fn.lower().endswith(".safetensors") for fn, _ in (spec.get("files") or []))
+
+                    def _load_transformers_llm():
+                        _ensure_torchaudio_compatible()
+                        _ensure_qwen_fast_kernels()
+                        from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToText, AutoModelForCausalLM
+
+                        def _load_tok():
+                            try:
+                                return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+                            except Exception:
+                                return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, use_fast=False)
+
+                        try:
+                            processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+                            if not hasattr(processor, "tokenizer"):
+                                tok = _load_tok()
+                                processor = _CausalLMProcessorAdapter(tok)
+                        except Exception:
+                            tok = _load_tok()
+                            processor = _CausalLMProcessorAdapter(tok)
+
+                        st_kw: Dict[str, Any] = {"use_safetensors": True} if has_st else {}
+                        try:
+                            mdl = AutoModelForImageTextToText.from_pretrained(
+                                model_dir,
+                                dtype=torch.bfloat16,
+                                attn_implementation="sdpa",
+                                device_map="cuda",
+                                trust_remote_code=True,
+                                **st_kw,
+                            )
+                        except Exception as first_err:
+                            if isinstance(first_err, (KeyError, ValueError, ImportError)) and not st_kw:
+                                raise
+                            try:
+                                mdl = AutoModelForCausalLM.from_pretrained(
+                                    model_dir,
+                                    torch_dtype=torch.bfloat16,
+                                    attn_implementation="sdpa",
+                                    device_map="auto",
+                                    trust_remote_code=True,
+                                    **st_kw,
+                                )
+                            except Exception:
+                                if not st_kw:
+                                    raise
+                                try:
+                                    mdl = AutoModelForImageTextToText.from_pretrained(
+                                        model_dir,
+                                        dtype=torch.bfloat16,
+                                        attn_implementation="sdpa",
+                                        device_map="cuda",
+                                        trust_remote_code=True,
+                                    )
+                                except Exception:
+                                    mdl = AutoModelForCausalLM.from_pretrained(
+                                        model_dir,
+                                        torch_dtype=torch.bfloat16,
+                                        attn_implementation="sdpa",
+                                        device_map="auto",
+                                        trust_remote_code=True,
+                                    )
+                        mode_tag = f"{spec['name']} · BF16 原生 · {ctx_len // 1024}K"
+                        mdl.eval()
+                        try:
+                            _optimize_qwen35_for_fast_inference(mdl, max_context_len=ctx_len)
+                        except Exception:
+                            pass
+                        return mdl, processor, mode_tag
+
+                    try:
+                        mdl, proc, mode_tag = _load_transformers_llm()
+                    except (KeyError, ValueError, ImportError) as up_e:
+                        print(f"检测到分词器或 transformers 组件缺失 ({up_e})，正在自动升级 transformers 及分词器依赖...")
+                        subprocess.check_call(
+                            [
+                                sys.executable,
+                                "-m",
+                                "pip",
+                                "install",
+                                "-q",
+                                "-U",
+                                "transformers",
+                                "accelerate",
+                                "qwen-vl-utils",
+                                "sentencepiece",
+                                "tiktoken",
+                                "protobuf",
+                                "blobfile",
+                            ]
+                        )
+                        import importlib
+                        import transformers
+                        importlib.reload(transformers)
+                        mdl, proc, mode_tag = _load_transformers_llm()
+
+                    new_llm = {
+                        "backend": "transformers",
+                        "model": mdl,
+                        "processor": proc,
+                        "model_id": target_id,
+                        "model_name": spec["name"],
+                        "context_length": ctx_len,
+                    }
+                    mode_label = mode_tag
+
+                elif pipeline_arch in ("qwen38_27b_gguf", "gguf"):
+                    new_llm = _start_qwen_gguf_server(
+                        gguf_path=staged_ctx["gguf_path"],
+                        mmproj_path=staged_ctx["mmproj_path"],
+                        ctx_len=ctx_len,
+                        cur_free_gb=free_before_gb,
+                        mtp_path=staged_ctx["mtp_path"],
+                        model_id=target_id,
+                        model_name=spec["name"],
+                        total_weights_gb=approx_gb,
+                        prebuilt_llama=staged_ctx["prebuilt_llama"],
+                    )
+                    mode_label = new_llm["mode_label"]
+
+                free_after_gb = torch.cuda.mem_get_info("cuda")[0] / (1024 ** 3)
+                vram_delta_gb = round(max(0.5, free_before_gb - free_after_gb), 1)
+
+                LOADED_RUNTIMES[target_id] = {
+                    "model_id": target_id,
+                    "name": spec["name"],
+                    "modality": spec["modality"],
+                    "mode_label": mode_label,
+                    "pipeline": new_pipe,
+                    "llm_bundle": new_llm,
+                    "vram_gb": vram_delta_gb,
+                    "loaded_at": time.time(),
+                }
+                _sync_legacy_globals()
+
+                if _refresh_drive_mount_state():
+                    def _save_last_model_marker(mid: str):
+                        try:
+                            marker_p = "/content/drive/MyDrive/EasyColab_Models/_easycolab_last_active_model.json"
+                            os.makedirs(os.path.dirname(marker_p), exist_ok=True)
+                            tmp_m = marker_p + f".tmp.{os.getpid()}"
+                            with open(tmp_m, "w", encoding="utf-8") as mf:
+                                json.dump({"model_id": mid, "ts": time.time()}, mf)
+                            os.replace(tmp_m, marker_p)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_save_last_model_marker, args=(target_id,), daemon=True).start()
+
+                elapsed_s = round(time.time() - t_start, 1)
+                MODEL_DOWNLOAD_STATE["progress"] = 1.0
+                co_count = len(LOADED_RUNTIMES)
+                evict_tip = f"（因显存上限已自动腾退 {', '.join(evicted_names)}）" if evicted_names else ""
+                co_tip = f" | 当前共 {co_count} 个模型同时常驻显存，切换 0 等待" if co_count > 1 else ""
+                msg = f"{spec['name']} 已装载至显存 ({mode_label}，约 {vram_delta_gb}GB，耗时 {elapsed_s}s){co_tip}！{evict_tip}{auto_switched_notice}"
+                MODEL_DOWNLOAD_STATE["message"] = msg
+                print(msg)
+                return True, msg
+
+    except Exception as e:
+        _sync_legacy_globals()
+        err = f"加载 {spec['name']} 至显存失败: {str(e)}"
+        MODEL_DOWNLOAD_STATE["message"] = err
+        print(err)
+        return False, err
+    finally:
+        MODEL_DOWNLOAD_STATE["is_loading_vram"] = False
+        with _FOREGROUND_DRIVE_COND:
+            _FOREGROUND_DRIVE_COND.notify_all()
+        touch_activity()
 
 
 def load_minimax_h3_to_vram_core(
@@ -5295,6 +7151,154 @@ def load_minimax_h3_to_vram_core(
     hf_token: str = "",
 ) -> Tuple[bool, str]:
     return load_model_to_vram_core("minimax_h3", "bf16", offload_mode, hf_token)
+
+
+def _start_boot_idle_prewarm_if_safe() -> None:
+    """
+    开机空窗期智能静默预热：
+    - 仅在实例刚启动且 Google Drive 已挂载、无任何加载/下载/生成任务时，将上次主力模型提前从云盘拉入本地内存盘/NVMe；
+    - 绝不调用 touch_activity()（不影响自动省额度休眠），绝不碰 GPU_LOCK 与 MODEL_DOWNLOAD_STATE；
+    - 若用户开始操作其他模型，0.3 秒内立即中止预热并让出 100% 带宽与锁资源。
+    """
+    def _prewarm_worker():
+        if _PREWARM_ABORT_EVENT.wait(timeout=5.0):
+            return
+        if (
+            _PREWARM_ABORT_EVENT.is_set()
+            or _is_foreground_drive_busy()
+            or MODEL_DOWNLOAD_STATE["is_downloading"]
+            or GPU_LOCK.locked()
+            or LOADED_RUNTIMES
+            or COMFYUI_STATE.get("is_starting")
+            or COMFYUI_STATE.get("is_running")
+        ):
+            return
+        if not _refresh_drive_mount_state():
+            return
+
+        marker_p = "/content/drive/MyDrive/EasyColab_Models/_easycolab_last_active_model.json"
+        if not os.path.isfile(marker_p):
+            return
+        try:
+            with open(marker_p, "r", encoding="utf-8") as mf:
+                meta = json.load(mf)
+            mid = str((meta or {}).get("model_id") or "").strip()
+        except Exception:
+            return
+
+        if not mid or mid not in MODEL_CATALOG:
+            return
+        spec = MODEL_CATALOG[mid]
+        pipeline_arch = spec.get("pipeline_arch") or mid
+        req_files = [fn for fn, _ in (spec.get("files") or [])]
+        if not req_files:
+            return
+
+        # 优先预热 DiT 与 VAE 分片，确保即使大体积模型部分预热也能加速多步采样主干
+        if pipeline_arch == "minimax_h3":
+            req_files = (
+                [fn for fn in req_files if "transformer" in fn]
+                + [fn for fn in req_files if "vae" in fn]
+                + [fn for fn in req_files if "text_encoder" in fn]
+            )
+
+        if mid == "qwen38_27b_gguf":
+            core_req = ["Qwen3.8-27B-UD-Q4_K_M.gguf", "mmproj-F16.gguf"]
+            if not all(_find_existing_model_file(mid, fn) for fn in core_req):
+                return
+            req_files = [fn for fn in req_files if _find_existing_model_file(mid, fn)]
+        else:
+            if not all(_find_existing_model_file(mid, fn) for fn in req_files):
+                return
+
+        if not MODEL_STAGE_LOCK.acquire(blocking=False):
+            return
+        try:
+            if (
+                _PREWARM_ABORT_EVENT.is_set()
+                or _is_foreground_drive_busy()
+                or MODEL_DOWNLOAD_STATE["is_downloading"]
+                or GPU_LOCK.locked()
+                or LOADED_RUNTIMES
+            ):
+                return
+
+            if pipeline_arch in ("qwen38_27b_gguf", "gguf"):
+                _ensure_llama_server_binary(silent=True)
+
+            approx_gb = float(spec.get("approx_size_gb") or 20.0)
+            approx_bytes = int(approx_gb * (1024 ** 3))
+            _, nvme_dir, _ = _get_model_dirs(mid)
+
+            use_shm = (
+                approx_gb <= 35.0
+                and pipeline_arch not in ("minimax_h3", "minimax_h3_image")
+                and os.path.exists("/dev/shm")
+                and _safe_shm_available_bytes(reserve_ram_gb=56.0) >= approx_bytes + (16 * 1024 ** 3)
+            )
+            if use_shm:
+                dest_base = f"/dev/shm/EasyColab_Models/{mid}"
+                budget_bytes = max(0, _safe_shm_available_bytes(reserve_ram_gb=56.0) - (16 * 1024 ** 3))
+            else:
+                os.makedirs(nvme_dir, exist_ok=True)
+                free_nvme = shutil.disk_usage(nvme_dir).free
+                if free_nvme < 48 * (1024 ** 3):
+                    return
+                dest_base = nvme_dir
+                budget_bytes = max(0, free_nvme - (36 * 1024 ** 3))
+
+            prewarm_items: List[Tuple[str, str, int, str]] = []
+            planned_bytes = 0
+            for fn in req_files:
+                src_p = _find_existing_model_file(mid, fn)
+                if not src_p or not src_p.startswith("/content/drive/") or not os.path.isfile(src_p):
+                    continue
+                sz = os.path.getsize(src_p)
+                dst_p = os.path.join(dest_base, fn)
+                if os.path.isfile(dst_p) and os.path.getsize(dst_p) == sz:
+                    ok_v, _ = _validate_weight_file_fast(dst_p)
+                    if ok_v:
+                        continue
+                    with contextlib.suppress(OSError):
+                        os.remove(dst_p)
+                if planned_bytes + sz > budget_bytes:
+                    continue
+                planned_bytes += sz
+                prewarm_items.append((src_p, dst_p, sz, fn))
+
+            if not prewarm_items:
+                return
+
+            print(
+                f"⚡ [开机静默预热] 检测到上次常用模型 {spec['name']}，正在后台无感预热 "
+                f"{len(prewarm_items)} 个云盘分片 ({planned_bytes / (1024 ** 3):.1f} GB)..."
+            )
+            _batch_pull_from_drive_fast(
+                prewarm_items,
+                spec["name"],
+                prog_start=None,
+                prog_end=None,
+                cancel_ev=_PREWARM_ABORT_EVENT,
+            )
+            if mid == "minimax_h3_image" and not _PREWARM_ABORT_EVENT.is_set():
+                with contextlib.suppress(Exception):
+                    prepare_minimax_h3_image_assembled_dir(
+                        target_id=mid,
+                        repo_id=spec.get("repo_id") or "MiniMaxAI/MiniMax-H3-Image",
+                        link_weights=False,
+                    )
+            with _TELEMETRY_LOCK:
+                _CACHED_FILE_STATUS_MAP.pop(mid, None)
+            _trigger_bg_file_status_refresh(mid)
+            print(f"⚡ [开机静默预热] {spec['name']} 本地热缓存预热就绪，点击「加载到显存」即可极速装载！")
+        except GenerationAbortedError:
+            print("[开机静默预热] 检测到新前台指令，已秒级中止后台预热让出全部带宽。")
+        except Exception:
+            pass
+        finally:
+            MODEL_STAGE_LOCK.release()
+
+    threading.Thread(target=_prewarm_worker, daemon=True).start()
 
 
 def _enable_high_vram_optimizations(
@@ -5775,6 +7779,17 @@ _COMFY_BG_SYNC_STARTED = False
 _COMFY_ADOPT_CHECKED = False
 _COMFY_STATE_FILE = "/tmp/.easycolab_comfy_state.json"
 _COMFY_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "counts": (0, 0, 0), "outputs": [], "packs": []}
+_COMFY_FS_REFRESHING = False
+_CACHED_COMFY_FS_SNAPSHOT: Dict[str, Any] = {
+    "ts": 0.0,
+    "mode": "local_only",
+    "label": "实例本地高速存储",
+    "is_drive": False,
+    "persist_root": "/content/EasyColab_ComfyUI_Data" if os.path.exists("/content") else os.path.join(os.getcwd(), "EasyColab_ComfyUI_Data"),
+    "counts": (0, 0, 0),
+    "outputs": [],
+    "preset_packs": [],
+}
 
 COMFY_TEMPLATE_RAW_BASE = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/"
 
@@ -6477,15 +8492,17 @@ def _build_and_install_comfy_preset_workflows(
     return installed_files
 
 
-def _get_comfy_preset_packs_status(persist_root: str) -> List[Dict[str, Any]]:
+def _get_comfy_preset_packs_status(persist_root: str, comfy_root: str = "") -> List[Dict[str, Any]]:
     wf_dir = os.path.join(persist_root, "user", "default", "workflows")
     results: List[Dict[str, Any]] = []
     for pack in COMFY_PRESET_WORKFLOW_PACKS:
         models = pack["models"]
         installed_m = 0
         for sub, fname, _, _, _ in models:
-            p = os.path.join(persist_root, "models", sub, fname)
-            if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
+            cands = [os.path.join(persist_root, "models", sub, fname)]
+            if comfy_root:
+                cands.insert(0, os.path.join(comfy_root, "models", sub, fname))
+            if any(os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024 for p in cands):
                 installed_m += 1
         wfs = pack["workflows"]
         installed_wf = sum(1 for w in wfs if os.path.isfile(os.path.join(wf_dir, w)))
@@ -6505,12 +8522,12 @@ def _get_comfy_preset_packs_status(persist_root: str) -> List[Dict[str, Any]]:
     return results
 
 
-def _resolve_comfyui_persistence_paths() -> Tuple[str, str, str, str, bool]:
+def _resolve_comfyui_persistence_paths(allow_probe: bool = True) -> Tuple[str, str, str, str, bool]:
     comfy_root = "/content/ComfyUI" if os.path.exists("/content") else os.path.join(os.getcwd(), "ComfyUI")
     if _refresh_drive_mount_state():
         persist_root = "/content/drive/MyDrive/EasyColab_ComfyUI"
         return comfy_root, persist_root, "drive_symlink", "Google Drive 实时软链直连", True
-    if _has_rclone_drive_remote():
+    if _has_rclone_drive_remote(allow_probe=allow_probe):
         persist_root = "/content/drive_mirror/EasyColab_ComfyUI"
         return comfy_root, persist_root, "rclone_drive_sync", "Google Drive 自动软链持久化", True
     persist_root = (
@@ -6519,6 +8536,79 @@ def _resolve_comfyui_persistence_paths() -> Tuple[str, str, str, str, bool]:
         else os.path.join(os.getcwd(), "EasyColab_ComfyUI_Data")
     )
     return comfy_root, persist_root, "local_only", "实例本地高速存储", False
+
+
+def _sync_comfyui_hybrid_model_links(comfy_root: str, persist_root: str) -> None:
+    """
+    构建 ComfyUI 模型双层极速路径：
+    1. 将 models/<sub> 由“目录级云盘软链”转为真实本地目录 +“单文件级软链”，保留本地 NVMe 热缓存文件直读 (2.5GB/s)；
+    2. 生成 extra_model_paths.yaml 将持久化云盘目录挂载为次级兜底检索路径，彻底避免工作流切换阻塞云盘 FUSE。
+    """
+    models_dir = os.path.join(comfy_root, "models")
+    persist_models_dir = os.path.join(persist_root, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    os.makedirs(persist_models_dir, exist_ok=True)
+
+    all_model_subdirs = set(COMFY_STANDARD_MODEL_SUBDIRS)
+    for base_d in (persist_models_dir, models_dir):
+        if os.path.isdir(base_d):
+            for entry in os.listdir(base_d):
+                if entry in ("configs", "__pycache__") or entry.startswith("."):
+                    continue
+                if os.path.isdir(os.path.join(base_d, entry)):
+                    all_model_subdirs.add(entry)
+
+    is_same_root = os.path.abspath(models_dir) == os.path.abspath(persist_models_dir)
+    for sub in sorted(all_model_subdirs):
+        local_sub = os.path.join(models_dir, sub)
+        persist_sub = os.path.join(persist_models_dir, sub)
+        os.makedirs(persist_sub, exist_ok=True)
+        if not is_same_root:
+            if os.path.islink(local_sub):
+                # 仅解除旧的目录级软链指针，绝不动云盘 persist_sub 中的真实文件
+                os.unlink(local_sub)
+            elif os.path.isfile(local_sub):
+                os.remove(local_sub)
+            os.makedirs(local_sub, exist_ok=True)
+
+            # 清理本地目录中的悬空软链
+            for root_l, _, lfiles in os.walk(local_sub):
+                for lfn in lfiles:
+                    lp = os.path.join(root_l, lfn)
+                    if os.path.islink(lp) and not os.path.exists(lp):
+                        with contextlib.suppress(OSError):
+                            os.unlink(lp)
+
+            # 为云盘 persist_sub 中尚无本地热缓存的文件创建单文件软链
+            for root_p, dirs_p, pfiles in os.walk(persist_sub):
+                dirs_p[:] = [d for d in dirs_p if not d.startswith(".") and d != "__pycache__"]
+                rel_r = os.path.relpath(root_p, persist_sub)
+                for pfn in pfiles:
+                    if pfn.startswith(".") or pfn.endswith((".part", ".tmp", ".syncing")):
+                        continue
+                    src_p = os.path.abspath(os.path.join(root_p, pfn))
+                    dst_dir = local_sub if rel_r == "." else os.path.join(local_sub, rel_r)
+                    dst_p = os.path.join(dst_dir, pfn)
+                    os.makedirs(dst_dir, exist_ok=True)
+                    if os.path.islink(dst_p):
+                        if os.path.abspath(os.path.realpath(dst_p)) != src_p:
+                            with contextlib.suppress(OSError):
+                                os.unlink(dst_p)
+                            with contextlib.suppress(OSError):
+                                os.symlink(src_p, dst_p)
+                    elif not os.path.exists(dst_p):
+                        with contextlib.suppress(OSError):
+                            os.symlink(src_p, dst_p)
+
+    try:
+        yaml_lines = ["easycolab_drive:", f"  base_path: {persist_models_dir}"]
+        for sub in sorted(all_model_subdirs):
+            yaml_lines.append(f"  {sub}: {sub}/")
+        yaml_path = os.path.join(comfy_root, "extra_model_paths.yaml")
+        with open(yaml_path, "w", encoding="utf-8") as yf:
+            yf.write("\n".join(yaml_lines) + "\n")
+    except Exception:
+        pass
 
 
 def _safe_symlink_dir(target_dir: str, link_path: str):
@@ -6565,16 +8655,18 @@ def _scan_comfyui_counts_and_outputs() -> Tuple[Tuple[int, int, int], List[Dict[
             pass
 
     model_exts = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx"}
-    m_count = 0
-    m_base = os.path.join(persist_root, "models")
-    if os.path.isdir(m_base):
-        try:
-            for root_d, _, fnames in os.walk(m_base):
-                for fn in fnames:
-                    if os.path.splitext(fn)[1].lower() in model_exts:
-                        m_count += 1
-        except Exception:
-            pass
+    seen_model_rels = set()
+    for base_m in (os.path.join(comfy_root, "models"), os.path.join(persist_root, "models")):
+        if os.path.isdir(base_m):
+            try:
+                for root_d, _, fnames in os.walk(base_m):
+                    for fn in fnames:
+                        if os.path.splitext(fn)[1].lower() in model_exts:
+                            rel_m = os.path.relpath(os.path.join(root_d, fn), base_m)
+                            seen_model_rels.add(rel_m)
+            except Exception:
+                pass
+    m_count = len(seen_model_rels)
 
     wf_count = 0
     wf_dir = os.path.join(persist_root, "user", "default", "workflows")
@@ -6751,15 +8843,97 @@ def _poll_local_comfyui_runtime_quiet():
             if h_sig != COMFYUI_STATE.get("last_history_count", 0) and COMFYUI_STATE.get("last_history_count", 0) != 0:
                 touch_activity()
                 _COMFY_STATUS_CACHE["ts"] = 0.0
+                _trigger_bg_comfyui_fs_refresh(force=True)
             COMFYUI_STATE["last_history_count"] = h_sig
     except Exception:
         pass
 
 
+def _refresh_comfyui_fs_snapshot_sync() -> None:
+    """在后台线程扫描 ComfyUI 云盘目录统计与预置包状态，严禁阻塞 HTTP 状态线程"""
+    comfy_root, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths(allow_probe=True)
+    _COMFY_STATUS_CACHE["ts"] = 0.0
+    counts, recent_outputs = _scan_comfyui_counts_and_outputs()
+    preset_packs = _get_comfy_preset_packs_status(persist_root, comfy_root=comfy_root)
+    with _TELEMETRY_LOCK:
+        _CACHED_COMFY_FS_SNAPSHOT.update({
+            "ts": time.time(),
+            "mode": mode,
+            "label": label,
+            "is_drive": is_drive,
+            "persist_root": persist_root,
+            "counts": counts,
+            "outputs": recent_outputs,
+            "preset_packs": preset_packs,
+        })
+    COMFYUI_STATE["persistence_mode"] = mode
+    COMFYUI_STATE["persistence_label"] = label
+    COMFYUI_STATE["drive_persisted"] = is_drive
+    COMFYUI_STATE["custom_nodes_count"] = counts[0]
+    COMFYUI_STATE["models_count"] = counts[1]
+    COMFYUI_STATE["workflows_count"] = counts[2]
+
+
+def _trigger_bg_comfyui_fs_refresh(force: bool = False) -> None:
+    global _COMFY_FS_REFRESHING
+    if not force and _is_foreground_drive_busy():
+        return
+    with _TELEMETRY_LOCK:
+        if _COMFY_FS_REFRESHING:
+            return
+        _COMFY_FS_REFRESHING = True
+
+    def _worker():
+        global _COMFY_FS_REFRESHING
+        try:
+            _refresh_comfyui_fs_snapshot_sync()
+        except Exception:
+            pass
+        finally:
+            with _TELEMETRY_LOCK:
+                _COMFY_FS_REFRESHING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def get_comfyui_status_dict() -> Dict[str, Any]:
-    _, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths()
-    (cn_count, m_count, wf_count), recent_outputs = _scan_comfyui_counts_and_outputs()
-    preset_packs = _get_comfy_preset_packs_status(persist_root)
+    now = time.time()
+    with _TELEMETRY_LOCK:
+        snap = dict(_CACHED_COMFY_FS_SNAPSHOT)
+    ts_val = float(snap.get("ts") or 0.0)
+    if ts_val <= 0.0 or (not _is_foreground_drive_busy() and (now - ts_val) >= 25.0):
+        _trigger_bg_comfyui_fs_refresh(force=(ts_val <= 0.0))
+
+    if ts_val <= 0.0:
+        _, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths(allow_probe=False)
+        cn_count = int(COMFYUI_STATE.get("custom_nodes_count") or 0)
+        m_count = int(COMFYUI_STATE.get("models_count") or 0)
+        wf_count = int(COMFYUI_STATE.get("workflows_count") or 0)
+        recent_outputs: List[Dict[str, Any]] = []
+        preset_packs = [
+            {
+                "id": pk["id"],
+                "title": pk["title"],
+                "badge": pk["badge"],
+                "scenario": pk["scenario"],
+                "approx_size_gb": pk["approx_size_gb"],
+                "workflows": pk["workflows"],
+                "installed_models": 0,
+                "total_models": len(pk["models"]),
+                "workflows_installed": False,
+                "ready": False,
+            }
+            for pk in COMFY_PRESET_WORKFLOW_PACKS
+        ]
+    else:
+        persist_root = str(snap["persist_root"])
+        mode = str(snap["mode"])
+        label = str(snap["label"])
+        is_drive = bool(snap["is_drive"])
+        cn_count, m_count, wf_count = snap["counts"]
+        recent_outputs = list(snap["outputs"])
+        preset_packs = list(snap["preset_packs"])
+
     COMFYUI_STATE["persistence_mode"] = mode
     COMFYUI_STATE["persistence_label"] = label
     COMFYUI_STATE["drive_persisted"] = is_drive
@@ -6829,16 +9003,37 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
         os.makedirs(os.path.join(persist_root, "output"), exist_ok=True)
         os.makedirs(os.path.join(persist_root, "input"), exist_ok=True)
 
-        # 1. 自动接管自定义节点在 models/ 下新建的非软链目录，迁移至持久化目录并建立软链
+        # 1. 将 ComfyUI/models/* 保持为单文件级云盘软链，并将本地新下载的热缓存真实权重同步备份至持久化目录（保留本地热副本）
         models_dir = os.path.join(comfy_root, "models")
         if os.path.isdir(models_dir):
-            for entry in os.listdir(models_dir):
+            _sync_comfyui_hybrid_model_links(comfy_root, persist_root)
+            for entry in sorted(os.listdir(models_dir)):
                 if entry in ("configs", "__pycache__") or entry.startswith("."):
                     continue
                 local_sub = os.path.join(models_dir, entry)
-                if os.path.isdir(local_sub) and not os.path.islink(local_sub):
-                    persist_sub = os.path.join(persist_root, "models", entry)
-                    _safe_symlink_dir(persist_sub, local_sub)
+                persist_sub = os.path.join(persist_root, "models", entry)
+                if not os.path.isdir(local_sub) or os.path.abspath(local_sub) == os.path.abspath(persist_sub):
+                    continue
+                for root_m, _, mfiles in os.walk(local_sub):
+                    rel_m = os.path.relpath(root_m, local_sub)
+                    for fn_m in mfiles:
+                        if fn_m.startswith(".") or fn_m.endswith((".part", ".tmp", ".syncing")):
+                            continue
+                        src_m = os.path.join(root_m, fn_m)
+                        if os.path.islink(src_m) or not os.path.isfile(src_m):
+                            continue
+                        dst_m_dir = persist_sub if rel_m == "." else os.path.join(persist_sub, rel_m)
+                        dst_m = os.path.join(dst_m_dir, fn_m)
+                        try:
+                            if os.path.isfile(dst_m) and os.path.getsize(dst_m) == os.path.getsize(src_m):
+                                continue
+                            if persist_root.startswith("/content/drive/MyDrive/"):
+                                _stream_file_to_drive_zero_cache(src_m, dst_m)
+                            else:
+                                os.makedirs(dst_m_dir, exist_ok=True)
+                                shutil.copy2(src_m, dst_m)
+                        except Exception:
+                            pass
 
         # 2. 将本地高速 NVMe 上的 custom_nodes 增量镜像同步到持久化目录，并记录 Git 源清单
         cn_local = os.path.join(comfy_root, "custom_nodes")
@@ -6861,7 +9056,7 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
                 dst_node = os.path.join(cn_persist, entry)
                 if shutil.which("rsync"):
                     subprocess.run(
-                        ["rsync", "-a", "--delete", "--exclude=__pycache__", f"{src_node}/", f"{dst_node}/"],
+                        ["rsync", "-a", "--delete", "--exclude=__pycache__", "--exclude=.git/", f"{src_node}/", f"{dst_node}/"],
                         check=False,
                     )
                 else:
@@ -6893,9 +9088,9 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
                     "rclone", "copy",
                     persist_root,
                     "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI",
-                    "--transfers", "8",
+                    "--transfers", "4",
                     "--checkers", "16",
-                    "--drive-chunk-size", "64M",
+                    "--drive-chunk-size", "128M",
                     "--exclude", "**/__pycache__/**",
                     "--exclude", "**/*.part",
                     "--exclude", "**/*.tmp",
@@ -6906,6 +9101,7 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
         COMFYUI_STATE["last_sync_ts"] = time.time()
         _COMFY_STATUS_CACHE["ts"] = 0.0
         (cn_count, m_count, wf_count), _ = _scan_comfyui_counts_and_outputs()
+        _trigger_bg_comfyui_fs_refresh(force=True)
         msg = f"已持久化至 {label}（节点 {cn_count} 个 · 权重 {m_count} 个 · 工作流 {wf_count} 个）"
         if not quiet:
             COMFYUI_STATE["status_message"] = msg
@@ -6922,9 +9118,9 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
 
 def _comfyui_periodic_drive_sync_loop():
     while True:
-        time.sleep(60.0)
+        time.sleep(180.0)
         if COMFYUI_STATE.get("is_running") and not COMFYUI_STATE.get("is_starting"):
-            if COMFYUI_STATE.get("queue_running", 0) == 0:
+            if COMFYUI_STATE.get("queue_running", 0) == 0 and not _is_foreground_drive_busy():
                 sync_comfyui_to_drive_core(quiet=True)
 
 
@@ -7038,6 +9234,7 @@ def stop_comfyui_core(sync_before_stop: bool = True) -> Tuple[bool, str]:
         COMFYUI_STATE["queue_pending"] = 0
         COMFYUI_STATE["progress"] = 0.0
         COMFYUI_STATE["status_message"] = "ComfyUI 已停止（节点、模型与工作流已持久化保存至 Google Drive）"
+        _trigger_bg_comfyui_fs_refresh(force=True)
         print("[ComfyUI] 服务与公网隧道已停止，GPU 显存已回收。")
         return True, COMFYUI_STATE["status_message"]
 
@@ -7111,29 +9308,21 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
                 check=False,
             )
 
-        # 3. 建立 Google Drive 软链体系：models/* 各子目录、user 工作流配置、output 成片输出全部自动软链至持久化根目录
+        # 3. 建立 Google Drive 混合加速体系：models/* 单文件级软链（保留本地 NVMe 热缓存）+ extra_model_paths.yaml 兜底 + user/output 软链
         COMFYUI_STATE["progress"] = 0.48
-        COMFYUI_STATE["status_message"] = f"正在建立 {label} 目录软链 (models / workflows / output)..."
-        os.makedirs(os.path.join(persist_root, "models"), exist_ok=True)
-        all_model_subdirs = set(COMFY_STANDARD_MODEL_SUBDIRS)
-        for existing_sub in os.listdir(os.path.join(persist_root, "models")):
-            if not existing_sub.startswith(".") and os.path.isdir(os.path.join(persist_root, "models", existing_sub)):
-                all_model_subdirs.add(existing_sub)
-        for sub in sorted(all_model_subdirs):
-            _safe_symlink_dir(
-                os.path.join(persist_root, "models", sub),
-                os.path.join(comfy_root, "models", sub),
-            )
+        COMFYUI_STATE["status_message"] = f"正在建立 {label} 目录混合加速索引 (models / workflows / output)..."
+        _sync_comfyui_hybrid_model_links(comfy_root, persist_root)
         _safe_symlink_dir(os.path.join(persist_root, "user"), os.path.join(comfy_root, "user"))
         _safe_symlink_dir(os.path.join(persist_root, "output"), os.path.join(comfy_root, "output"))
         _ensure_comfyui_beginner_assets(comfy_root, persist_root)
 
-        # 若云盘中已有任何预置包的全部权重，但缺少中文工作流文件或工作流版本尚未升级至 v2 (修复 widgets_values_named 兼容)，自动重新生成
+        # 若云盘或本地已有任何预置包的全部权重，但缺少中文工作流文件或工作流版本尚未升级至 v2 (修复 widgets_values_named 兼容)，自动重新生成
         wf_dir_chk = os.path.join(persist_root, "user", "default", "workflows")
         schema_v2_ok = os.path.isfile(os.path.join(wf_dir_chk, ".easycolab_wf_schema_v2"))
         for pk in COMFY_PRESET_WORKFLOW_PACKS:
             if all(
                 os.path.isfile(os.path.join(persist_root, "models", sub, fn))
+                or os.path.isfile(os.path.join(comfy_root, "models", sub, fn))
                 for sub, fn, _, _, _ in pk["models"]
             ):
                 if (not schema_v2_ok) or (not all(os.path.isfile(os.path.join(wf_dir_chk, w)) for w in pk["workflows"])):
@@ -7289,6 +9478,7 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
             pass
         _COMFY_STATUS_CACHE["ts"] = 0.0
         (cn_count, m_count, _), _ = _scan_comfyui_counts_and_outputs()
+        _trigger_bg_comfyui_fs_refresh(force=True)
         ok_msg = f"ComfyUI 已就绪（{label} · 节点 {cn_count} 个 · 权重 {m_count} 个）"
         COMFYUI_STATE["status_message"] = ok_msg
         print(f"[ComfyUI] 画布公网隧道已开通: {cf_url_box[0]}")
@@ -7325,10 +9515,26 @@ def download_comfyui_model_core(
 
     clean_sub = re.sub(r"[^a-zA-Z0-9_.-]", "", (subfolder or "diffusion_models").strip()) or "diffusion_models"
     comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
-    dest_dir = os.path.join(persist_root, "models", clean_sub)
-    os.makedirs(dest_dir, exist_ok=True)
+    persist_sub = os.path.join(persist_root, "models", clean_sub)
+    os.makedirs(persist_sub, exist_ok=True)
+    local_sub = os.path.join(comfy_root, "models", clean_sub)
+    use_local_hot = False
     if os.path.isdir(comfy_root):
-        _safe_symlink_dir(dest_dir, os.path.join(comfy_root, "models", clean_sub))
+        if mode == "drive_symlink":
+            try:
+                use_local_hot = (shutil.disk_usage(comfy_root).free / (1024 ** 3)) >= 24.0
+            except Exception:
+                use_local_hot = False
+        if use_local_hot:
+            if os.path.islink(local_sub):
+                os.unlink(local_sub)
+            os.makedirs(local_sub, exist_ok=True)
+            dest_dir = local_sub
+        else:
+            dest_dir = persist_sub
+            _sync_comfyui_hybrid_model_links(comfy_root, persist_root)
+    else:
+        dest_dir = persist_sub
 
     COMFYUI_STATE["is_downloading_weight"] = True
     COMFYUI_STATE["progress"] = 0.05
@@ -7339,16 +9545,22 @@ def download_comfyui_model_core(
             repo_id = hf_m.group(1)
             rel_file = hf_m.group(2)
             base_name = os.path.basename(filename.strip() or rel_file)
+            final_path = os.path.join(dest_dir, base_name)
+            if os.path.islink(final_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(final_path)
             COMFYUI_STATE["status_message"] = f"正在 8 线程极速下载 {base_name} 至 models/{clean_sub}..."
             print(f"[ComfyUI 极速下载] {repo_id} -> {rel_file} -> models/{clean_sub}/{base_name}")
-            dl_path = fast_parallel_hf_download(repo_id=repo_id, filename=rel_file, dest_dir=dest_dir, hf_token=token)
-            final_path = os.path.join(dest_dir, base_name)
+            dl_path = fast_parallel_hf_download(repo_id=repo_id, filename=rel_file, dest_dir=dest_dir, hf_token=token, dest_filename=base_name)
             if os.path.abspath(dl_path) != os.path.abspath(final_path):
                 shutil.move(dl_path, final_path)
         elif raw_src.startswith("http://") or raw_src.startswith("https://"):
             url_path = urllib.parse.urlparse(raw_src).path
             base_name = os.path.basename(filename.strip() or url_path) or f"model_{int(time.time())}.safetensors"
             final_path = os.path.join(dest_dir, base_name)
+            if os.path.islink(final_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(final_path)
             COMFYUI_STATE["status_message"] = f"正在下载 {base_name} 至 models/{clean_sub}..."
             print(f"[ComfyUI 直链下载] {raw_src} -> models/{clean_sub}/{base_name}")
             headers = {"User-Agent": "EasyColab/2.0"}
@@ -7380,15 +9592,27 @@ def download_comfyui_model_core(
                 return False, "填写 HuggingFace 仓库 ID (如 Comfy-Org/Wan_2.1_ComfyUI_repackaged) 时请同时填写文件路径"
             rel_file = filename.strip()
             base_name = os.path.basename(rel_file)
-            COMFYUI_STATE["status_message"] = f"正在 8 线程极速下载 {base_name} 至 models/{clean_sub}..."
-            dl_path = fast_parallel_hf_download(repo_id=raw_src, filename=rel_file, dest_dir=dest_dir, hf_token=token)
             final_path = os.path.join(dest_dir, base_name)
+            if os.path.islink(final_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(final_path)
+            COMFYUI_STATE["status_message"] = f"正在 8 线程极速下载 {base_name} 至 models/{clean_sub}..."
+            dl_path = fast_parallel_hf_download(repo_id=raw_src, filename=rel_file, dest_dir=dest_dir, hf_token=token, dest_filename=base_name)
             if os.path.abspath(dl_path) != os.path.abspath(final_path):
                 shutil.move(dl_path, final_path)
 
+        if use_local_hot and mode == "drive_symlink":
+            threading.Thread(
+                target=_async_backup_to_drive,
+                args=(final_path, persist_sub, base_name),
+                daemon=True,
+            ).start()
+        elif os.path.isdir(comfy_root):
+            _sync_comfyui_hybrid_model_links(comfy_root, persist_root)
         if mode == "rclone_drive_sync":
-            sync_comfyui_to_drive_core(quiet=True)
+            threading.Thread(target=sync_comfyui_to_drive_core, kwargs={"quiet": True}, daemon=True).start()
         _COMFY_STATUS_CACHE["ts"] = 0.0
+        _trigger_bg_comfyui_fs_refresh(force=True)
         sz_gb = os.path.getsize(final_path) / (1024 ** 3)
         msg = f"权重 {base_name} ({sz_gb:.2f} GB) 已下载至 models/{clean_sub} 并持久化到 {label}（在画布按 R 键即可刷新选用）"
         COMFYUI_STATE["progress"] = 1.0
@@ -7452,18 +9676,39 @@ def install_comfyui_preset_pack_core(
 
         for idx, (sub, fname, repo_id, repo_rel_path, approx_gb) in enumerate(models_list, start=1):
             touch_activity()
-            dest_dir = os.path.join(persist_root, "models", sub)
-            os.makedirs(dest_dir, exist_ok=True)
-            if os.path.isdir(comfy_root):
-                _safe_symlink_dir(dest_dir, os.path.join(comfy_root, "models", sub))
-
-            final_path = os.path.join(dest_dir, fname)
+            persist_sub = os.path.join(persist_root, "models", sub)
+            os.makedirs(persist_sub, exist_ok=True)
+            local_sub = os.path.join(comfy_root, "models", sub)
+            persist_path = os.path.join(persist_sub, fname)
+            local_path = os.path.join(local_sub, fname)
             base_prog = 0.05 + 0.80 * ((idx - 1) / float(max(1, total_m)))
             COMFYUI_STATE["progress"] = round(base_prog, 3)
 
-            if os.path.isfile(final_path) and os.path.getsize(final_path) > 1024 * 1024:
+            if (os.path.isfile(local_path) and os.path.getsize(local_path) > 1024 * 1024) or (
+                os.path.isfile(persist_path) and os.path.getsize(persist_path) > 1024 * 1024
+            ):
                 print(f"[ComfyUI 预置包] ({idx}/{total_m}) 已存在跳过: models/{sub}/{fname}")
                 continue
+
+            use_local_hot = False
+            if os.path.isdir(comfy_root) and mode == "drive_symlink":
+                try:
+                    use_local_hot = (shutil.disk_usage(comfy_root).free / (1024 ** 3)) >= float(approx_gb) + 20.0
+                except Exception:
+                    use_local_hot = False
+            if use_local_hot:
+                if os.path.islink(local_sub):
+                    os.unlink(local_sub)
+                os.makedirs(local_sub, exist_ok=True)
+                dest_dir = local_sub
+                final_path = local_path
+            else:
+                dest_dir = persist_sub
+                final_path = persist_path
+
+            if os.path.islink(final_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(final_path)
 
             COMFYUI_STATE["status_message"] = (
                 f"[{idx}/{total_m}] 正在 8 线程极速下载 {fname} (约 {approx_gb:.1f} GB)..."
@@ -7475,6 +9720,7 @@ def install_comfyui_preset_pack_core(
                 dest_dir=dest_dir,
                 hf_token=token,
                 num_connections=8,
+                dest_filename=fname,
             )
             if os.path.abspath(dl_path) != os.path.abspath(final_path):
                 shutil.move(dl_path, final_path)
@@ -7486,11 +9732,18 @@ def install_comfyui_preset_pack_core(
                         shutil.rmtree(nested_dir, ignore_errors=True)
                     except Exception:
                         pass
+            if use_local_hot and mode == "drive_symlink":
+                threading.Thread(
+                    target=_async_backup_to_drive,
+                    args=(final_path, persist_sub, fname),
+                    daemon=True,
+                ).start()
 
         COMFYUI_STATE["progress"] = 0.88
         COMFYUI_STATE["status_message"] = f"正在生成「{target_pack['title']}」全中文三步傻瓜注释工作流..."
         installed_wfs = _build_and_install_comfy_preset_workflows(persist_root, [pack_id])
         if os.path.isdir(comfy_root):
+            _sync_comfyui_hybrid_model_links(comfy_root, persist_root)
             _safe_symlink_dir(os.path.join(persist_root, "user"), os.path.join(comfy_root, "user"))
             _safe_symlink_dir(os.path.join(persist_root, "output"), os.path.join(comfy_root, "output"))
             _ensure_comfyui_beginner_assets(comfy_root, persist_root)
@@ -7501,6 +9754,7 @@ def install_comfyui_preset_pack_core(
             sync_comfyui_to_drive_core(quiet=True)
 
         _COMFY_STATUS_CACHE["ts"] = 0.0
+        _trigger_bg_comfyui_fs_refresh(force=True)
         wf_names_str = "、".join(installed_wfs) if installed_wfs else "、".join(target_pack["workflows"])
 
         # 若 ComfyUI 正在运行，主动轻触 /object_info 刷新模型下拉缓存；若尚未启动且开启了 auto_start，直接自动拉起画布
@@ -9238,8 +11492,9 @@ def attach_macos_api_routes(app: FastAPI):
 
     @app.post("/minimax_api/config_idle")
     def api_config_idle(req: IdleConfigRequest):
-        global IDLE_TIMEOUT_MINUTES
+        global IDLE_TIMEOUT_MINUTES, _IDLE_AUTO_RELEASE_TRIGGERED
         IDLE_TIMEOUT_MINUTES = req.idle_timeout_minutes
+        _IDLE_AUTO_RELEASE_TRIGGERED = False
         touch_activity()
         return get_gpu_status_dict()
 
@@ -9321,6 +11576,16 @@ def attach_macos_api_routes(app: FastAPI):
         res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
         res["action_ok"] = ok
         res["action_message"] = msg
+        return res
+
+    @app.post("/minimax_api/sync_drive_models")
+    def api_sync_drive_models():
+        touch_activity()
+        sync_info = sync_local_models_to_drive_if_needed()
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = bool(sync_info.get("ok", False))
+        res["action_message"] = str(sync_info.get("message") or "")
+        res["sync_info"] = sync_info
         return res
 
     @app.post("/minimax_api/config_api_key")
@@ -9996,10 +12261,20 @@ def attach_macos_api_routes(app: FastAPI):
                 model_id_override=norm_id,
             )
         target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-        if not MODEL_DOWNLOAD_STATE["is_downloading"]:
+        should_spawn = False
+        with _MODEL_TASK_DISPATCH_LOCK:
+            if not MODEL_DOWNLOAD_STATE["is_downloading"]:
+                MODEL_DOWNLOAD_STATE["is_downloading"] = True
+                MODEL_DOWNLOAD_STATE["progress"] = 0.02
+                MODEL_DOWNLOAD_STATE["message"] = (
+                    f"正在为 {MODEL_CATALOG[target_id]['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
+                )
+                should_spawn = True
+        if should_spawn:
             t = threading.Thread(
                 target=download_model_weights_core,
                 args=(target_id, req.hf_token),
+                kwargs={"_preclaimed": True},
                 daemon=True,
             )
             t.start()
@@ -10022,10 +12297,18 @@ def attach_macos_api_routes(app: FastAPI):
                 model_id_override=norm_id,
             )
         target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-        if not MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+        should_spawn = False
+        with _MODEL_TASK_DISPATCH_LOCK:
+            if not MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+                MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
+                MODEL_DOWNLOAD_STATE["progress"] = 0.04
+                MODEL_DOWNLOAD_STATE["message"] = f"正在准备装载 {MODEL_CATALOG[target_id]['name']}..."
+                should_spawn = True
+        if should_spawn:
             t = threading.Thread(
                 target=load_model_to_vram_core,
                 args=(target_id, req.precision_mode, req.offload_mode, req.hf_token, req.context_length),
+                kwargs={"_preclaimed": True},
                 daemon=True,
             )
             t.start()
@@ -10042,6 +12325,8 @@ def attach_macos_api_routes(app: FastAPI):
         global CURRENT_STAGE_BAR_LABEL
         touch_activity()
         ABORT_GENERATION_EVENT.set()
+        LOAD_CANCEL_EVENT.set()
+        _PREWARM_ABORT_EVENT.set()
         for ev in list(_JOB_CANCEL_EVENTS.values()):
             ev.set()
         for jid, j in list(JOBS.items()):
@@ -10052,11 +12337,12 @@ def attach_macos_api_routes(app: FastAPI):
         CURRENT_STAGE_BAR_LABEL = None
         with CONSOLE_LOCK:
             ACTIVE_TQDM_BARS.clear()
-        print("[任务控制] 已收到停止指令，正在中断当前 GPU 推理并清空进度缓存...")
+        print("[任务控制] 已收到停止指令，正在中断当前 GPU 推理/加载并清空进度缓存...")
 
         def _clear_abort_after_release():
-            with GPU_LOCK:
+            with MODEL_STAGE_LOCK, GPU_LOCK:
                 ABORT_GENERATION_EVENT.clear()
+                LOAD_CANCEL_EVENT.clear()
                 with CONSOLE_LOCK:
                     ACTIVE_TQDM_BARS.clear()
 
@@ -10796,7 +13082,9 @@ if __name__ == "__main__":
         )
         share_url = urllib.parse.urlsplit(tunnel)._replace(scheme="https").geturl()
         print(f"EasyColab URL: {share_url}", flush=True)
+        _start_boot_idle_prewarm_if_safe()
         try:
             ui.block_thread()
         finally:
+            _PREWARM_ABORT_EVENT.set()
             ui.close()

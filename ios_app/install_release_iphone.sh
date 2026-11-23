@@ -324,6 +324,7 @@ res_files = [
     os.path.join(project_root, "VERSION"),
     os.path.join(project_root, "app.py"),
     os.path.join(project_root, "EasyColab_Server.ipynb"),
+    os.path.join(project_root, "ios_app", "PrivacyInfo.xcprivacy"),
     os.path.join(proj_root, "Assets.xcassets"),
 ]
 res_files = [p for p in res_files if os.path.exists(p)]

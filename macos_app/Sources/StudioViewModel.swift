@@ -32,6 +32,7 @@ class StudioViewModel: ObservableObject {
 
     var bridgeScript: String { LocalRuntimePaths.resolveBundledOrRepoFile("colab_bridge.py") }
     var appPyPath: String { LocalRuntimePaths.resolveBundledOrRepoFile("app.py") }
+    var comfyLocalProxyScript: String { LocalRuntimePaths.resolveBundledOrRepoFile("comfy_local_proxy.py") }
 
     @Published var maskServerURL: Bool = UserDefaults.standard.bool(forKey: "maskServerURL") {
         didSet { UserDefaults.standard.set(maskServerURL, forKey: "maskServerURL") }
@@ -63,8 +64,17 @@ class StudioViewModel: ObservableObject {
 
     @Published var colabServerURL: String = UserDefaults.standard.string(forKey: "colabServerURL") ?? "" {
         didSet {
-            if Self.normalizeServerURL(oldValue) != Self.normalizeServerURL(colabServerURL) {
-                adminPassword = Self.savedAdminPassword(for: colabServerURL)
+            let normOld = Self.normalizeServerURL(oldValue)
+            let normNew = Self.normalizeServerURL(colabServerURL)
+            if normOld != normNew {
+                let savedForNew = Self.savedAdminPassword(for: colabServerURL)
+                if normOld.isEmpty && !adminPassword.isEmpty && savedForNew.isEmpty && !normNew.isEmpty {
+                    var passwords = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
+                    passwords[normNew] = adminPassword
+                    UserDefaults.standard.set(passwords, forKey: "adminPasswordsByURL")
+                } else {
+                    adminPassword = savedForNew
+                }
                 remoteApiKeySynced = false
                 remoteIdleSynced = false
                 remoteContextSynced = false
@@ -117,6 +127,8 @@ class StudioViewModel: ObservableObject {
 
     // Colab CLI 唤醒与真实账本状态
     @Published var cliLoggedIn: Bool = false
+    @Published var isBindingAccount: Bool = false
+    @Published var authErrorBanner: String = ""
     @Published var accountEmail: String = ""
     @Published var showOAuthCodeInput: Bool = false
     @Published var oauthCodeText: String = ""
@@ -142,6 +154,9 @@ class StudioViewModel: ObservableObject {
         didSet { UserDefaults.standard.set(wakeGPUChoice, forKey: "wakeGPUChoiceV2") }
     }
     @Published var isWakingColab: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    @Published var isMountingDrive: Bool = false {
         didSet { syncMacOSRuntimeActivityAssertion() }
     }
 
@@ -259,6 +274,11 @@ class StudioViewModel: ObservableObject {
     @Published var comfyWeightFilenameInput: String = ""
     @Published var comfyWeightSubfolder: String = "diffusion_models"
     @Published var comfyPullingOutputRelPath: String? = nil
+
+    var activeComfyProxyProcess: Process? = nil
+    var activeComfyProxyPort: Int = 0
+    var activeComfyProxyTarget: String = ""
+    var activeComfyProxyPassword: String = ""
     @Published var modelTaskProgress: Double = 0.0
 
     @Published var selectedPrecision: String = "bf16"
@@ -437,6 +457,7 @@ class StudioViewModel: ObservableObject {
     var keepaliveDaemonStdinPipe: Pipe? = nil
     var keepaliveDaemonStdoutPipe: Pipe? = nil
     var isStartingKeepaliveDaemon: Bool = false
+    var isAutoReleasingIdleRuntime: Bool = false
     @Published var keepaliveProxyWSConnected: Bool = false
     var lastIdleSyncAttemptAt: Date = .distantPast
     var lastContextSyncAttemptAt: Date = .distantPast
@@ -571,6 +592,7 @@ class StudioViewModel: ObservableObject {
             || vramTotalGB > 0
 
         stopKeepaliveDaemon()
+        stopComfyLocalProxy()
         stopLiveGenerationTimer()
         isConnected = false
         modelLoaded = false
@@ -899,16 +921,18 @@ class StudioViewModel: ObservableObject {
                 "Syncing Colab GPU VRAM & \(activeModelSpec.name) weight status..."
             )
         }
+        let isHeavyTaskActive = isGenerating || isLoadingModel || isDownloadingWeights
         do {
             var req = try adminRequest(url)
-            req.timeoutInterval = isGenerating ? 28 : (silent ? 20 : 22)
+            req.timeoutInterval = isHeavyTaskActive ? 28 : (silent ? 20 : 22)
             let (data, resp) = try await adminSession.data(for: req)
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
 
             if statusCode == 404 {
-                // 生成视频高负载期间单次 404 可能为 Gradio FRP 隧道瞬断，需连续多次确认才判定进程已停止
-                consecutiveStatusFailures += (isGenerating ? 1 : 2)
-                if !silent || consecutiveStatusFailures >= 6 {
+                // 生成视频或云盘加载高负载期间单次 404 可能为 Gradio FRP 隧道瞬断，需连续多次确认才判定进程已停止
+                consecutiveStatusFailures += (isHeavyTaskActive ? 1 : 2)
+                let limit404 = isHeavyTaskActive ? 8 : 6
+                if !silent || consecutiveStatusFailures >= limit404 {
                     consecutiveStatusFailures = 0
                     resetStaleRemoteRuntimeState(
                         reason: L(
@@ -922,7 +946,7 @@ class StudioViewModel: ObservableObject {
 
             guard statusCode == 200 else {
                 consecutiveStatusFailures += 1
-                let failureLimit = isGenerating ? 8 : 5
+                let failureLimit = isHeavyTaskActive ? 10 : 5
                 if !silent || consecutiveStatusFailures >= failureLimit {
                     resetStaleRemoteRuntimeState(
                         reason: L(
@@ -958,7 +982,7 @@ class StudioViewModel: ObservableObject {
             }
         } catch {
             consecutiveStatusFailures += 1
-            let failureLimit = isGenerating ? 8 : 5
+            let failureLimit = isHeavyTaskActive ? 10 : 5
             if !silent {
                 resetStaleRemoteRuntimeState(reason: L(
                     "连接失败: \(error.localizedDescription)",
@@ -1025,16 +1049,20 @@ class StudioViewModel: ObservableObject {
             let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
             applyStatusResponse(decoded)
 
-            while isDownloadingWeights {
+            while isDownloadingWeights && isConnected {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !isConnected { break }
                 if let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await adminSession.data(for: adminRequest(statusURL)),
-                   let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
-                    applyStatusResponse(sDecoded)
-                    if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
-                    if !(sDecoded.is_downloading ?? false) {
-                        isDownloadingWeights = false
-                        break
+                   var sReq = try? adminRequest(statusURL) {
+                    sReq.timeoutInterval = 28
+                    if let (sData, _) = try? await adminSession.data(for: sReq),
+                       let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
+                        applyStatusResponse(sDecoded)
+                        if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
+                        if !(sDecoded.is_downloading ?? false) {
+                            isDownloadingWeights = false
+                            break
+                        }
                     }
                 }
             }
@@ -1097,16 +1125,20 @@ class StudioViewModel: ObservableObject {
             let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
             applyStatusResponse(decoded)
 
-            while isLoadingModel {
+            while isLoadingModel && isConnected {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !isConnected { break }
                 if let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await adminSession.data(for: adminRequest(statusURL)),
-                   let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
-                    applyStatusResponse(sDecoded)
-                    if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
-                    if !(sDecoded.is_loading_vram ?? false) {
-                        isLoadingModel = false
-                        break
+                   var sReq = try? adminRequest(statusURL) {
+                    sReq.timeoutInterval = 28
+                    if let (sData, _) = try? await adminSession.data(for: sReq),
+                       let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
+                        applyStatusResponse(sDecoded)
+                        if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
+                        if !(sDecoded.is_loading_vram ?? false) {
+                            isLoadingModel = false
+                            break
+                        }
                     }
                 }
             }
@@ -1634,6 +1666,7 @@ class StudioViewModel: ObservableObject {
         }
 
         stopKeepaliveDaemon()
+        stopComfyLocalProxy()
         stopLiveGenerationTimer()
         isConnected = false
         modelLoaded = false
@@ -1664,6 +1697,7 @@ class StudioViewModel: ObservableObject {
         lastContextSyncAttemptAt = .distantPast
         uptimeSeconds = 0
         cuBurnRatePerHour = 0.0
+        isAutoReleasingIdleRuntime = false
         syncMacOSRuntimeActivityAssertion()
     }
 

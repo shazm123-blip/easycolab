@@ -20,6 +20,8 @@ APP_PY_PATH = os.path.join(REPO_ROOT, "app.py")
 
 
 def _load_app_helpers():
+    from typing import Optional, Tuple
+
     with open(APP_PY_PATH, "r", encoding="utf-8") as f:
         source = f.read()
     tree = ast.parse(source, filename=APP_PY_PATH)
@@ -41,8 +43,8 @@ def _load_app_helpers():
         "os": os,
         "socket": socket,
         "shutil": mock.MagicMock(),
-        "Optional": object,
-        "Tuple": tuple,
+        "Optional": Optional,
+        "Tuple": Tuple,
         "LOADED_RUNTIMES": {},
         "_get_system_ram_gb": lambda: (0.0, 0.0),
     }
@@ -188,7 +190,7 @@ class ColabBridgeKeepaliveTest(unittest.TestCase):
             "m.patch('colab_bridge._has_valid_token', return_value=True).start();"
             "m.patch('colab_bridge._sync_and_adopt_sessions', return_value=({}, [])).start();"
             "info = type('I', (), {'paid_compute_units_balance': 100.0, 'consumption_rate_hourly': 0.0, 'assignments_count': 0})();"
-            "m.patch.object(colab_bridge.state, '_client', type('C', (), {'get_consumption_user_info': lambda self: info})());"
+            "m.patch.object(colab_bridge.state, '_client', type('C', (), {'get_consumption_user_info': lambda self: info})()).start();"
             "colab_bridge.cmd_keepalive_daemon()"
         )
         proc = subprocess.Popen(
@@ -539,6 +541,143 @@ class MiniMaxH3ImageEngineTest(unittest.TestCase):
             self.assertNotIn("num_inference_steps", first_kw)
             self.assertNotIn("guidance_scale", first_kw)
             self.assertNotIn("negative_prompt", first_kw)
+
+
+class ColabCli08AuthAndRepoIdRegressionTest(unittest.TestCase):
+    def test_keyring_fallback_preserves_token_file_and_headless_session_never_deletes_it(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = os.path.join(tmp, "token.json")
+            tok_payload = {
+                "token": "ya29.test_access_token",
+                "refresh_token": "1//test_refresh_token",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "123456-custom.apps.googleusercontent.com",
+                "client_secret": "sec",
+                "scopes": list(colab_bridge.PUBLIC_SCOPES),
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+            fake_auth = mock.MagicMock()
+            fake_auth._get_token_from_keyring = mock.MagicMock(return_value=json.dumps(tok_payload))
+
+            with mock.patch.object(colab_bridge, "TOKEN_CONFIG_PATH", tok_path), \
+                 mock.patch.object(colab_bridge, "_colab_auth", fake_auth):
+                self.assertTrue(colab_bridge._has_valid_token())
+                self.assertTrue(os.path.exists(tok_path))
+
+                # Accessing state.client in colab_cli 0.8+ calls get_credentials() which must
+                # use _headless_get_authorized_session and MUST NOT delete token.json.
+                colab_bridge.state._client = None
+                try:
+                    client = colab_bridge.state.client
+                    self.assertIsNotNone(client)
+                    self.assertTrue(os.path.exists(tok_path))
+                finally:
+                    colab_bridge.state._client = None
+
+    def test_app_normalize_hf_repo_id_and_notebook_writefile_magic(self):
+        import json
+        import re
+        from typing import Tuple
+
+        with open(APP_PY_PATH, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=APP_PY_PATH)
+        selected = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in {"_normalize_hf_repo_and_pattern", "_normalize_hf_repo_id"}
+        ]
+        self.assertEqual(len(selected), 2)
+        mod = ast.Module(body=selected, type_ignores=[])
+        ast.fix_missing_locations(mod)
+        ns = {"re": re, "Tuple": Tuple}
+        exec(compile(mod, APP_PY_PATH, "exec"), ns)
+
+        self.assertEqual(
+            ns["_normalize_hf_repo_id"]("https://huggingface.co/Qwen/Qwen3.8-27B/tree/main"),
+            "Qwen/Qwen3.8-27B",
+        )
+        self.assertEqual(ns["_normalize_hf_repo_id"]("MiniMaxAI/MiniMax-H3"), "MiniMaxAI/MiniMax-H3")
+
+        nb_path = os.path.join(REPO_ROOT, "EasyColab_Server.ipynb")
+        with open(nb_path, "r", encoding="utf-8") as f:
+            nb = json.load(f)
+        cells = {c.get("metadata", {}).get("id"): c for c in nb.get("cells", [])}
+        self.assertIn("write_webui", cells)
+        self.assertEqual(cells["write_webui"]["source"][0], "%%writefile app.py\n")
+
+    def test_idle_watchdog_ignores_idle_comfyui_and_cmd_keepalive_does_not_reset_client_hb(self):
+        with open(APP_PY_PATH, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=APP_PY_PATH)
+        selected = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_is_server_actively_busy"
+        ]
+        self.assertEqual(len(selected), 1)
+        mod = ast.Module(body=selected, type_ignores=[])
+        ast.fix_missing_locations(mod)
+
+        class _DummyLock:
+            def __init__(self, locked: bool = False):
+                self._locked = locked
+            def locked(self):
+                return self._locked
+
+        ns = {
+            "MODEL_DOWNLOAD_STATE": {"is_downloading": False, "is_loading_vram": False},
+            "GPU_LOCK": _DummyLock(False),
+            "_ACTIVE_API_STREAMS": 0,
+            "COMFYUI_STATE": {
+                "is_running": True,
+                "is_starting": False,
+                "is_downloading_weight": False,
+                "is_syncing_drive": False,
+                "installing_pack_id": "",
+                "queue_running": 0,
+                "queue_pending": 0,
+            },
+        }
+        exec(compile(mod, APP_PY_PATH, "exec"), ns)
+        # Idle running ComfyUI must NOT block auto-release
+        self.assertFalse(ns["_is_server_actively_busy"]())
+
+        # Active ComfyUI queue or drive sync MUST block auto-release
+        ns["COMFYUI_STATE"]["queue_running"] = 1
+        self.assertTrue(ns["_is_server_actively_busy"]())
+        ns["COMFYUI_STATE"]["queue_running"] = 0
+        ns["COMFYUI_STATE"]["is_syncing_drive"] = True
+        self.assertTrue(ns["_is_server_actively_busy"]())
+
+        # cmd_keepalive must pass touch_client_hb=False so it doesn't loop-reset idle timer
+        sess = SessionState(
+            name="easycolab",
+            token="tok_k",
+            url="https://8080-gpu-test.prod.r.colab.dev",
+            endpoint="m-s-k",
+            kernel_id="kid-k",
+            session_id="sid-k",
+        )
+        fake_info = mock.MagicMock(
+            paid_compute_units_balance=50.0,
+            consumption_rate_hourly=1.71,
+            assignments_count=1,
+        )
+        fake_client = mock.MagicMock()
+        fake_client.get_consumption_user_info.return_value = fake_info
+        fake_ws = mock.MagicMock()
+        with mock.patch("colab_bridge._has_valid_token", return_value=True), \
+             mock.patch("colab_bridge._sync_and_adopt_sessions", return_value=({"easycolab": sess}, [])), \
+             mock.patch("colab_bridge._touch_colab_tunnel_keepalive"), \
+             mock.patch("colab_bridge._resolve_or_start_remote_kernel", return_value="kid-k"), \
+             mock.patch("colab_bridge._open_colab_proxy_ws", return_value=fake_ws), \
+             mock.patch("colab_bridge._send_proxy_ws_heartbeat", return_value=True) as m_hb, \
+             mock.patch.object(colab_bridge.state, "_client", fake_client), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            colab_bridge.cmd_keepalive()
+        m_hb.assert_called_once()
+        self.assertIs(m_hb.call_args.kwargs.get("touch_client_hb"), False)
 
 
 if __name__ == "__main__":

@@ -462,7 +462,7 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
         self.admin_input = QLineEdit()
         self.admin_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.admin_input.setPlaceholderText(tr("管理密码", "Management password"))
-        self.admin_input.textEdited.connect(self.vm.set_admin_password)
+        self.admin_input.textEdited.connect(self._on_admin_password_edited)
         auth_row.addWidget(self.admin_input)
         copy_admin = QPushButton(tr("复制密码", "Copy password"))
         copy_admin.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.vm.admin_password))
@@ -483,6 +483,17 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
         self.drive_pill.setToolTip(tr("Google Drive 云盘持久化已激活", "Google Drive cloud persistence active"))
         self.drive_pill.setVisible(False)
         hw_hdr.addWidget(self.drive_pill)
+
+        self.mount_drive_btn = set_btn_role(QPushButton(tr("挂载云盘", "Mount Drive")), "pill")
+        self.mount_drive_btn.setToolTip(
+            tr(
+                "立即为当前运行中的实例挂载 Google Drive 并自动同步已下载模型",
+                "Mount Google Drive live on the running instance and sync downloaded models",
+            )
+        )
+        self.mount_drive_btn.clicked.connect(self.vm.mount_google_drive_headless)
+        self.mount_drive_btn.setVisible(False)
+        hw_hdr.addWidget(self.mount_drive_btn)
 
         self.chart_mode_btn = set_btn_role(QPushButton(tr("同屏", "Overlay")), "pill")
         self.chart_mode_btn.setToolTip(
@@ -1106,8 +1117,15 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
         if val:
             self.vm.set_wake_gpu_choice(str(val))
 
+    def _on_admin_password_edited(self, text: str) -> None:
+        if not self.vm.normalized_base_url and self.url_input.text().strip():
+            self.vm.set_colab_server_url(self.url_input.text())
+        self.vm.set_admin_password(text)
+
     def _on_connect_clicked(self) -> None:
         self.vm.set_colab_server_url(self.url_input.text())
+        if self.admin_input.text() and not self.vm.admin_password:
+            self.vm.set_admin_password(self.admin_input.text())
         self.vm.check_colab_status(silent=False)
 
     def _on_idle_combo_changed(self, idx: int) -> None:
@@ -1132,8 +1150,7 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
             self.vm.disconnect_remote_colab()
 
     def _on_hf_token_edited(self) -> None:
-        self.vm.hf_token = self.hf_token_input.text().strip()
-        self.vm._save_setting("hfToken", self.vm.hf_token)
+        self.vm.set_hf_token(self.hf_token_input.text())
 
     def _on_offline_quick_action(self) -> None:
         if self.vm.cli_logged_in:
@@ -1375,6 +1392,11 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
 
         self.hw_gpu_lbl.setText(self.vm.gpu_name)
         self.drive_pill.setVisible(self.vm.drive_persisted)
+        self.mount_drive_btn.setVisible(self.vm.is_connected and self.vm.cli_logged_in and not self.vm.drive_persisted)
+        self.mount_drive_btn.setEnabled(not self.vm.is_mounting_drive)
+        self.mount_drive_btn.setText(
+            tr("挂载中...", "Mounting...") if self.vm.is_mounting_drive else tr("挂载云盘", "Mount Drive")
+        )
 
         # 2. CU Ledger & Idle Timeout
         self.cu_title_lbl.setText(

@@ -113,7 +113,7 @@ class ViewModelServicesMixin:
             if py.exists():
                 try:
                     chk = subprocess.run(
-                        [str(py), "-c", "import colab_cli, google.auth, websocket"],
+                        [str(py), "-c", "import colab_cli, colab_cli.auth, google.auth, google_auth_oauthlib.flow, requests, websocket"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=8,
@@ -468,6 +468,62 @@ class ViewModelServicesMixin:
                     self.check_colab_status(silent=False)
 
             self._dispatch_ui(finish_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def mount_google_drive_headless(self) -> None:
+        if not self.cli_logged_in:
+            self.status_message = tr(
+                "请先绑定 Google 账号后再挂载 Google Drive 云盘。",
+                "Please bind your Google account before mounting Google Drive.",
+            )
+            self.state_changed.emit()
+            return
+        if self.is_mounting_drive:
+            return
+        self.is_mounting_drive = True
+        tip = tr(
+            "正在为当前云端实例自动挂载 Google Drive 云盘 (首次授权留意浏览器弹窗)...",
+            "Mounting Google Drive on the active Colab instance (check browser if first-time consent is needed)...",
+        )
+        self.status_message = tip
+        self.append_console_line(tip)
+        self.state_changed.emit()
+
+        base = self.normalized_base_url
+
+        def worker() -> None:
+            try:
+                data = self._run_bridge_json(["mount_drive"], install_if_missing=True, timeout=210)
+            except Exception as exc:
+                data = {"ok": False, "mounted": False, "error": str(exc)}
+
+            mounted = bool(data.get("mounted", False))
+            if mounted and base:
+                try:
+                    self._admin_request("POST", f"{base}/minimax_api/sync_drive_models", json={}, timeout=15)
+                except Exception:
+                    pass
+
+            def apply_ui() -> None:
+                self.is_mounting_drive = False
+                raw_msg = str(data.get("message") or data.get("error") or "").strip()
+                if mounted:
+                    msg = localize_server_text(strip_emoji(raw_msg)) or tr(
+                        "Google Drive 云盘已挂载，正在同步本地已下载模型...",
+                        "Google Drive mounted! Syncing local models to Drive...",
+                    )
+                    self._set_status_and_log(msg)
+                    self.check_colab_status(silent=True)
+                else:
+                    msg = localize_server_text(strip_emoji(raw_msg)) or tr(
+                        "Google Drive 挂载未完成，请重试或查看运行日志。",
+                        "Google Drive mount did not complete. Please try again.",
+                    )
+                    self._set_status_and_log(msg)
+                self.state_changed.emit()
+
+            self._dispatch_ui(apply_ui)
 
         threading.Thread(target=worker, daemon=True).start()
 

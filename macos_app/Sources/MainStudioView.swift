@@ -418,8 +418,18 @@ struct MainStudioView: View {
                 .fixedSize()
                 .help(L("切换其他 Google 账号或退出当前绑定", "Switch to another Google account or sign out"))
             } else {
-                Button(L("绑定", "Bind")) { Task { await vm.startGoogleOAuthLogin() } }
-                    .controlSize(.small)
+                Button {
+                    Task { await vm.startGoogleOAuthLogin() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isBindingAccount && !vm.showOAuthCodeInput {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(vm.isBindingAccount && !vm.showOAuthCodeInput ? L("准备中...", "Loading...") : L("绑定", "Bind"))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(vm.isBindingAccount)
             }
         }
 
@@ -431,15 +441,63 @@ struct MainStudioView: View {
                     prompt: Text(L("粘贴浏览器显示的授权码", "Paste auth code from browser"))
                 )
                     .textFieldStyle(.roundedBorder)
-                Button(L("确认", "Confirm")) { Task { await vm.submitGoogleOAuthCode() } }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                Button {
+                    Task { await vm.submitGoogleOAuthCode() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isBindingAccount {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(L("确认", "Confirm"))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(vm.isBindingAccount)
                 Button(L("取消", "Cancel")) {
                     vm.showOAuthCodeInput = false
                     vm.oauthCodeText = ""
+                    vm.authErrorBanner = ""
                 }
                 .controlSize(.small)
+                .disabled(vm.isBindingAccount)
             }
+        }
+
+        if vm.isBindingAccount {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(vm.displayStatusMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        } else if !vm.authErrorBanner.isEmpty {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1.5)
+                Text(vm.authErrorBanner)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button {
+                    vm.authErrorBanner = ""
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(7)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.red.opacity(0.08))
+            )
         }
 
         if vm.cliLoggedIn {
@@ -542,10 +600,32 @@ struct MainStudioView: View {
                 if vm.drivePersisted {
                     Text(L("云盘持久化", "Drive Persisted"))
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.primary.opacity(0.055)))
+                        .background(Capsule().fill(Color.green.opacity(0.12)))
+                } else if vm.isConnected && vm.cliLoggedIn {
+                    Button {
+                        Task { await vm.mountGoogleDriveHeadless() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            if vm.isMountingDrive {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "icloud.and.arrow.up")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            Text(vm.isMountingDrive ? L("挂载中...", "Mounting...") : L("挂载云盘", "Mount Drive"))
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.11)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isMountingDrive)
+                    .help(L("立即为当前运行中的实例挂载 Google Drive 并自动同步已下载模型", "Mount Google Drive live on the running instance and sync downloaded models"))
                 }
                 if vm.vramTotalGB > 0 || vm.ramTotalGB > 0 || vm.diskTotalGB > 0 {
                     Button {

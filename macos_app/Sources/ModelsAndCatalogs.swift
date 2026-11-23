@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AVKit
+import CFNetwork
 import UniformTypeIdentifiers
 import ObjectiveC.runtime
 
@@ -644,6 +645,7 @@ struct ColabStatusResponse: Codable {
     var session_cu_used: Double?
     var idle_timeout_minutes: Int?
     var idle_remaining_seconds: Int?
+    var idle_auto_release_triggered: Bool?
     var api_key_enabled: Bool?
     var api_key_configured: Bool?
     var api_request_count: Int?
@@ -1163,6 +1165,40 @@ enum LocalRuntimePaths {
         appSupportDir.appendingPathComponent("venv", isDirectory: true)
     }
 
+    static func subprocessEnvironmentWithSystemProxy() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        let hasExplicitProxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+            .contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !hasExplicitProxy,
+           let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+            var httpProxyURL: String? = nil
+            if (settings["HTTPEnable"] as? NSNumber)?.intValue == 1,
+               let host = (settings["HTTPProxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !host.isEmpty,
+               let port = (settings["HTTPPort"] as? NSNumber)?.intValue, port > 0 {
+                let url = "http://\(host):\(port)"
+                httpProxyURL = url
+                env["http_proxy"] = url
+                env["HTTP_PROXY"] = url
+            }
+            if (settings["HTTPSEnable"] as? NSNumber)?.intValue == 1,
+               let host = (settings["HTTPSProxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !host.isEmpty,
+               let port = (settings["HTTPSPort"] as? NSNumber)?.intValue, port > 0 {
+                let url = "http://\(host):\(port)"
+                env["https_proxy"] = url
+                env["HTTPS_PROXY"] = url
+            } else if let httpProxyURL {
+                env["https_proxy"] = httpProxyURL
+                env["HTTPS_PROXY"] = httpProxyURL
+            }
+        }
+        return env
+    }
+
     static func findReadyBridgePython() -> String? {
         let fm = FileManager.default
         var candidates: [String] = []
@@ -1174,7 +1210,7 @@ enum LocalRuntimePaths {
         for py in candidates where fm.isExecutableFile(atPath: py) {
             let check = Process()
             check.executableURL = URL(fileURLWithPath: py)
-            check.arguments = ["-c", "import colab_cli, google.auth, websocket"]
+            check.arguments = ["-c", "import colab_cli, colab_cli.auth, google.auth, google_auth_oauthlib.flow, requests, websocket"]
             check.standardOutput = Pipe()
             check.standardError = Pipe()
             if (try? check.run()) != nil {
