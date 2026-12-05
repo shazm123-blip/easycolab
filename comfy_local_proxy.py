@@ -10,11 +10,28 @@ import sys
 import urllib.parse
 
 
+class ForbiddenRequestError(Exception):
+    """Raised when an incoming local proxy request fails CSRF / Origin validation."""
+
+
+def _is_allowed_local_origin(origin_value: str, local_port: int | None) -> bool:
+    parsed = urllib.parse.urlsplit(origin_value.strip())
+    if parsed.scheme.lower() != "http":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if local_port is not None and parsed.port != local_port:
+        return False
+    return parsed.path in ("", "/") and not parsed.query and not parsed.fragment
+
+
 def _rewrite_request_head(
     raw_head: bytes,
     target_scheme: str,
     target_netloc: str,
     basic_token: str,
+    local_port: int | None = None,
 ) -> tuple[bytes, bool]:
     """Rewrite incoming HTTP/1.x request headers for the authenticated upstream."""
     text = raw_head.decode("latin-1")
@@ -44,6 +61,10 @@ def _rewrite_request_head(
         low = name.strip().lower()
         val = value.strip()
 
+        if low == "sec-fetch-site":
+            if val.lower() == "cross-site":
+                raise ForbiddenRequestError("Cross-site request blocked")
+            continue
         if low == "upgrade" and val.lower() == "websocket":
             is_websocket = True
         if low == "connection":
@@ -52,6 +73,8 @@ def _rewrite_request_head(
         if low in drop_names:
             continue
         if low == "origin":
+            if not _is_allowed_local_origin(val, local_port):
+                raise ForbiddenRequestError(f"Foreign origin blocked: {val}")
             has_origin = True
             kept_headers.append(f"Origin: {target_origin}")
             continue
@@ -102,6 +125,7 @@ async def _handle_client(
     target_netloc: str,
     basic_token: str,
     ssl_ctx: ssl.SSLContext | None,
+    local_port: int | None = None,
 ) -> None:
     server_writer: asyncio.StreamWriter | None = None
     try:
@@ -111,12 +135,20 @@ async def _handle_client(
             return
 
         head_only = raw_head[:-4]
-        rewritten_head, _ = _rewrite_request_head(
-            head_only,
-            target_scheme=target_scheme,
-            target_netloc=target_netloc,
-            basic_token=basic_token,
-        )
+        try:
+            rewritten_head, is_websocket = _rewrite_request_head(
+                head_only,
+                target_scheme=target_scheme,
+                target_netloc=target_netloc,
+                basic_token=basic_token,
+                local_port=local_port,
+            )
+        except ForbiddenRequestError:
+            client_writer.write(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden"
+            )
+            await client_writer.drain()
+            return
 
         server_reader, server_writer = await asyncio.wait_for(
             asyncio.open_connection(target_host, target_port, ssl=ssl_ctx),
@@ -131,16 +163,16 @@ async def _handle_client(
             {t_c2s, t_s2c},
             return_when=asyncio.FIRST_COMPLETED,
         )
-        # If upstream already finished sending the HTTP response, close out cleanly.
-        if t_s2c in done:
+        # Close immediately if upstream finished or if either side of a WebSocket closed.
+        if t_s2c in done or is_websocket:
             for task in pending:
                 task.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.gather(*pending, return_exceptions=True)
         else:
-            # Client finished sending request body / EOF; wait for upstream response to finish.
+            # Client finished sending request body / EOF; wait briefly for upstream response.
             with contextlib.suppress(Exception):
-                await t_s2c
+                await asyncio.wait_for(t_s2c, timeout=30.0)
     except Exception:
         pass
     finally:
@@ -162,13 +194,15 @@ async def _run_proxy(target_url: str, password: str, listen_port: int) -> None:
     ssl_ctx = ssl.create_default_context() if scheme == "https" else None
     basic_token = base64.b64encode(f"easycolab:{password}".encode("utf-8")).decode("ascii")
 
+    bound_port_box: list[int | None] = [None]
     server = await asyncio.start_server(
-        lambda r, w: _handle_client(r, w, scheme, host, port, netloc, basic_token, ssl_ctx),
+        lambda r, w: _handle_client(r, w, scheme, host, port, netloc, basic_token, ssl_ctx, bound_port_box[0]),
         host="127.0.0.1",
         port=listen_port,
         limit=1024 * 1024,
     )
     bound_port = server.sockets[0].getsockname()[1]
+    bound_port_box[0] = bound_port
     print(f"PROXY_READY:{bound_port}", flush=True)
     async with server:
         await server.serve_forever()

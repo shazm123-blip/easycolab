@@ -46,10 +46,7 @@ if errorlevel 1 (
 )
 
 echo [4/4] 正在使用 PyInstaller 编译独立可执行程序 EasyColab.exe ...
-"%VENV_DIR%\Scripts\pyinstaller.exe" --noconfirm --clean ^
-    --distpath "%PROJECT_ROOT%\dist" ^
-    --workpath "%PROJECT_ROOT%\build\pyinstaller" ^
-    "%PROJECT_ROOT%\windows_app\EasyColab.spec"
+"%VENV_DIR%\Scripts\pyinstaller.exe" --noconfirm --clean --distpath "%PROJECT_ROOT%\dist" --workpath "%PROJECT_ROOT%\build\pyinstaller" "%PROJECT_ROOT%\windows_app\EasyColab.spec"
 if errorlevel 1 (
     echo [错误] PyInstaller 编译失败。
     popd

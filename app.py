@@ -94,6 +94,13 @@ class TerminalProgressMirror:
     def isatty(self):
         return getattr(self.orig_stream, "isatty", lambda: False)()
 
+    @property
+    def encoding(self):
+        return getattr(self.orig_stream, "encoding", "utf-8")
+
+    def fileno(self):
+        return self.orig_stream.fileno()
+
 
 CONSOLE_LOCK = threading.Lock()
 CONSOLE_LINES: deque = deque(maxlen=120)
@@ -1013,9 +1020,13 @@ def _optimize_qwen35_for_fast_inference(mdl, max_context_len: int = 32768):
                         **kwargs,
                     )
                 elif L == 1:
-                    cur_len = static_attn_lyr.cumulative_length
+                    cur_len_raw = static_attn_lyr.cumulative_length
+                    if isinstance(cur_len_raw, torch.Tensor):
+                        cur_len_t = cur_len_raw.to(device=s_pos3.device, dtype=torch.long)
+                    else:
+                        cur_len_t = torch.tensor(int(cur_len_raw), device=s_pos3.device, dtype=torch.long)
                     if position_ids is None:
-                        p3 = cur_len.reshape(1, 1, 1).expand(3, 1, 1)
+                        p3 = cur_len_t.reshape(1, 1, 1).expand(3, 1, 1)
                     else:
                         pos = position_ids
                         if pos.ndim == 1:
@@ -1033,7 +1044,7 @@ def _optimize_qwen35_for_fast_inference(mdl, max_context_len: int = 32768):
                         p3 = p3.to(device=s_pos3.device, dtype=s_pos3.dtype)
                     s_emb.copy_(inputs_embeds)
                     s_pos3.copy_(p3)
-                    mask_buf.scatter_(3, cur_len.reshape(1, 1, 1, 1), 0.0)
+                    mask_buf.scatter_(3, cur_len_t.reshape(1, 1, 1, 1), 0.0)
                     cg.replay()
                     return fast_out_cls(last_hidden_state=s_out, past_key_values=sc)
 
@@ -1596,8 +1607,10 @@ def _normalize_hf_repo_id(raw_repo: str) -> str:
     return repo_clean
 
 
-def _load_persisted_custom_models():
+def _load_persisted_custom_models(include_drive: bool = True):
     for path in _get_custom_models_json_paths():
+        if not include_drive and path.startswith("/content/drive/"):
+            continue
         if not os.path.exists(path):
             continue
         try:
@@ -1605,34 +1618,35 @@ def _load_persisted_custom_models():
                 items = json.load(f)
             if not isinstance(items, list):
                 continue
-            for item in items:
-                if not isinstance(item, dict) or not item.get("id") or not item.get("repo_id"):
-                    continue
-                mid = str(item["id"])
-                item_repo_low = str(item.get("repo_id") or "").strip().lower()
-                if mid in BUILTIN_MODEL_IDS or item_repo_low == "minimaxai/minimax-h3-image":
-                    continue
-                raw_files = item.get("files") or []
-                norm_files: List[Tuple[str, str]] = []
-                for rf in raw_files:
-                    if isinstance(rf, (list, tuple)) and len(rf) >= 2:
-                        norm_files.append((str(rf[0]), str(rf[1])))
-                    elif isinstance(rf, dict) and rf.get("name"):
-                        norm_files.append((str(rf["name"]), str(rf.get("desc") or rf["name"])))
-                if not norm_files:
-                    continue
-                MODEL_CATALOG[mid] = {
-                    "id": mid,
-                    "name": str(item.get("name") or item["repo_id"].split("/")[-1]),
-                    "repo_id": str(item["repo_id"]),
-                    "include_pattern": str(item.get("include_pattern") or ""),
-                    "modality": str(item.get("modality") or "llm_vlm"),
-                    "pipeline_arch": str(item.get("pipeline_arch") or "gguf"),
-                    "category": str(item.get("category") or "自定义 HuggingFace 模型"),
-                    "approx_size_gb": float(item.get("approx_size_gb") or 0.0),
-                    "files": norm_files,
-                    "is_custom": True,
-                }
+            with CUSTOM_MODELS_LOCK:
+                for item in items:
+                    if not isinstance(item, dict) or not item.get("id") or not item.get("repo_id"):
+                        continue
+                    mid = str(item["id"])
+                    item_repo_low = str(item.get("repo_id") or "").strip().lower()
+                    if mid in BUILTIN_MODEL_IDS or item_repo_low == "minimaxai/minimax-h3-image":
+                        continue
+                    raw_files = item.get("files") or []
+                    norm_files: List[Tuple[str, str]] = []
+                    for rf in raw_files:
+                        if isinstance(rf, (list, tuple)) and len(rf) >= 2:
+                            norm_files.append((str(rf[0]), str(rf[1])))
+                        elif isinstance(rf, dict) and rf.get("name"):
+                            norm_files.append((str(rf["name"]), str(rf.get("desc") or rf["name"])))
+                    if not norm_files:
+                        continue
+                    MODEL_CATALOG[mid] = {
+                        "id": mid,
+                        "name": str(item.get("name") or item["repo_id"].split("/")[-1]),
+                        "repo_id": str(item["repo_id"]),
+                        "include_pattern": str(item.get("include_pattern") or ""),
+                        "modality": str(item.get("modality") or "llm_vlm"),
+                        "pipeline_arch": str(item.get("pipeline_arch") or "gguf"),
+                        "category": str(item.get("category") or "自定义 HuggingFace 模型"),
+                        "approx_size_gb": float(item.get("approx_size_gb") or 0.0),
+                        "files": norm_files,
+                        "is_custom": True,
+                    }
             break
         except Exception as e:
             print(f"[自定义模型] 读取 {path} 跳过: {e}")
@@ -1892,9 +1906,7 @@ def fetch_hf_trending_models_core(
                 return list(cached[1])
 
     token = (hf_token or os.environ.get("HF_TOKEN") or "").strip()
-    headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    base_headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
 
     expand_qs = (
         "&expand[]=safetensors&expand[]=gguf&expand[]=likes"
@@ -1924,7 +1936,10 @@ def fetch_hf_trending_models_core(
         fetched = None
         for host in ("https://huggingface.co", "https://hf-mirror.com"):
             try:
-                req = urllib.request.Request(f"{host}{qpath}", headers=headers)
+                req_headers = dict(base_headers)
+                if token and host == "https://huggingface.co":
+                    req_headers["Authorization"] = f"Bearer {token}"
+                req = urllib.request.Request(f"{host}{qpath}", headers=req_headers)
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     if isinstance(data, list):
@@ -2005,15 +2020,16 @@ def fetch_hf_model_detail_core(repo_id: str, hf_token: str = "") -> Dict[str, An
         return {"ok": False, "error": "Invalid HuggingFace Repo ID"}
 
     token = (hf_token or os.environ.get("HF_TOKEN") or "").strip()
-    headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    base_headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
 
     meta: Optional[Dict[str, Any]] = None
     for host in ("https://huggingface.co", "https://hf-mirror.com"):
         try:
             url = f"{host}/api/models/{clean_id}?blobs=true"
-            req = urllib.request.Request(url, headers=headers)
+            req_headers = dict(base_headers)
+            if token and host == "https://huggingface.co":
+                req_headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=req_headers)
             with urllib.request.urlopen(req, timeout=12) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, dict) and (data.get("id") or data.get("modelId")):
@@ -2115,7 +2131,7 @@ def fetch_hf_model_detail_core(repo_id: str, hf_token: str = "") -> Dict[str, An
         try:
             r_url = f"{host}/{rid}/raw/main/README.md"
             r_req = urllib.request.Request(r_url, headers={"User-Agent": "EasyColab/2.0"})
-            if token:
+            if token and host == "https://huggingface.co":
                 r_req.add_header("Authorization", f"Bearer {token}")
             with urllib.request.urlopen(r_req, timeout=6) as r_resp:
                 raw_md = r_resp.read(32768).decode("utf-8", errors="ignore")
@@ -2220,16 +2236,17 @@ def inspect_and_resolve_hf_repo(
     token = (hf_token or os.environ.get("HF_TOKEN") or "").strip()
     if token:
         os.environ["HF_TOKEN"] = token
-    headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    base_headers = {"User-Agent": "EasyColab/2.0", "Accept": "application/json"}
 
     meta = None
     last_http_code = 0
     last_err = None
     for host in ("https://huggingface.co", "https://hf-mirror.com"):
         api_url = f"{host}/api/models/{repo_clean}?blobs=true"
-        req = urllib.request.Request(api_url, headers=headers)
+        req_headers = dict(base_headers)
+        if token and host == "https://huggingface.co":
+            req_headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(api_url, headers=req_headers)
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 meta = json.loads(resp.read().decode("utf-8"))
@@ -2553,23 +2570,55 @@ def remove_custom_hf_model_core(model_id: str, delete_files: bool = False) -> Tu
     mid = (model_id or "").strip()
     if not mid or mid in BUILTIN_MODEL_IDS or mid not in MODEL_CATALOG:
         return False, "只能移除用户自定义添加的模型"
-    name = MODEL_CATALOG[mid].get("name", mid)
+    removed_spec = dict(MODEL_CATALOG.get(mid) or {})
+    name = removed_spec.get("name", mid)
+    removed_repo = (removed_spec.get("repo_id") or "").strip()
     if mid in LOADED_RUNTIMES:
         unload_model_from_vram_core(mid)
     with CUSTOM_MODELS_LOCK:
         MODEL_CATALOG.pop(mid, None)
         _save_persisted_custom_models()
+        repo_still_used = bool(
+            removed_repo
+            and any((s.get("repo_id") or "").strip() == removed_repo for s in MODEL_CATALOG.values())
+        )
+    deleted_dirs = 0
+    if delete_files and removed_repo and not repo_still_used:
+        candidate_roots = [
+            os.path.join("/dev/shm/easycolab_models"),
+            os.path.join(os.getcwd(), "models"),
+            MODEL_BASE_ROOT,
+        ]
+        for base_root in candidate_roots:
+            if not base_root or not os.path.isdir(base_root):
+                continue
+            cand = os.path.join(base_root, removed_repo)
+            try:
+                base_real = os.path.realpath(base_root)
+                cand_real = os.path.realpath(cand)
+                if os.path.exists(cand) and os.path.commonpath([base_real, cand_real]) == base_real and cand_real != base_real:
+                    shutil.rmtree(cand, ignore_errors=True)
+                    deleted_dirs += 1
+            except Exception:
+                pass
     with _TELEMETRY_LOCK:
         _CACHED_FILE_STATUS_MAP.pop(mid, None)
     if SELECTED_MODEL_ID == mid:
         SELECTED_MODEL_ID = "z_image_turbo" if "z_image_turbo" in MODEL_CATALOG else next(iter(MODEL_CATALOG.keys()))
-    msg = f"已从模型中心移除自定义模型「{name}」"
+    extra = f"（已清理 {deleted_dirs} 处本地/云盘缓存目录）" if deleted_dirs > 0 else ""
+    msg = f"已从模型中心移除自定义模型「{name}」{extra}"
     MODEL_DOWNLOAD_STATE["message"] = msg
     print(f"[自定义模型] {msg}")
     return True, msg
 
 
-_load_persisted_custom_models()
+_load_persisted_custom_models(include_drive=False)
+if DRIVE_MOUNTED:
+    threading.Thread(
+        target=_load_persisted_custom_models,
+        kwargs={"include_drive": True},
+        daemon=True,
+    ).start()
 
 DEFAULT_OUTPUT_DIR = (
     "/content/drive/MyDrive/EasyColab_Outputs"
@@ -2581,8 +2630,16 @@ LEGACY_DRIVE_OUTPUT_DIRS = [
     "/content/drive/MyDrive/Aevix_Outputs",
     "/content/drive/MyDrive/MiniMax_H3_Outputs",
 ]
-os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
+os.makedirs(os.path.join(os.getcwd(), "outputs"), exist_ok=True)
 os.makedirs(os.path.join(os.getcwd(), "models"), exist_ok=True)
+if DRIVE_MOUNTED:
+    def _ensure_drive_output_dir_bg():
+        try:
+            os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_ensure_drive_output_dir_bg, daemon=True).start()
 
 
 def _refresh_drive_mount_state() -> bool:
@@ -2722,7 +2779,8 @@ def fast_parallel_hf_download(
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     temp_path = dest_path + ".part"
 
-    url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+    encoded_fn = urllib.parse.quote(filename, safe="/")
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{encoded_fn}"
     opener = urllib.request.build_opener(_StripAuthRedirectHandler())
     headers = {"User-Agent": "EasyColab/2.0"}
     token = (hf_token or os.environ.get("HF_TOKEN") or "").strip()
@@ -2784,6 +2842,8 @@ def fast_parallel_hf_download(
         def _download_chunk(byte_range: Tuple[int, int]):
             nonlocal downloaded_bytes
             start_b, end_b = byte_range
+            expected_len = end_b - start_b + 1
+            got_len = 0
             chunk_req = urllib.request.Request(
                 cdn_url,
                 headers={"User-Agent": "EasyColab/2.0", "Range": f"bytes={start_b}-{end_b}"},
@@ -2795,6 +2855,7 @@ def fast_parallel_hf_download(
                     if not buf:
                         break
                     wf.write(buf)
+                    got_len += len(buf)
                     now = time.time()
                     with dl_lock:
                         downloaded_bytes += len(buf)
@@ -2811,11 +2872,16 @@ def fast_parallel_hf_download(
                                 f"{cur_gb:.2f}G/{tot_gb:.2f}G [{int(elapsed):02d}s<{eta_s:02d}s, {speed_mbs:.1f}MB/s]\n"
                             )
                             sys.stdout.flush()
+            if got_len != expected_len:
+                raise IOError(f"Short range read for {filename} ({start_b}-{end_b}): got {got_len}/{expected_len} bytes")
 
         with ThreadPoolExecutor(max_workers=num_connections) as pool:
             futures = [pool.submit(_download_chunk, r) for r in ranges]
             for fut in as_completed(futures):
                 fut.result()
+
+        if downloaded_bytes != total_size:
+            raise IOError(f"Incomplete parallel download for {filename}: {downloaded_bytes}/{total_size} bytes")
 
         if stage_file:
             _stream_file_to_drive_zero_cache(stage_file, dest_path)
@@ -2827,6 +2893,10 @@ def fast_parallel_hf_download(
         return dest_path
 
     except Exception as e:
+        for cleanup_p in (temp_path, stage_file):
+            if cleanup_p and os.path.exists(cleanup_p):
+                with contextlib.suppress(Exception):
+                    os.remove(cleanup_p)
         err_str = str(e)
         if "401" in err_str or "403" in err_str:
             if not token:
@@ -2837,11 +2907,19 @@ def fast_parallel_hf_download(
                 f"下载受限仓库 {repo_id} 被拒绝 (HTTP 403 Gated Repo)：请先用浏览器打开 https://huggingface.co/{repo_id} 点击 Agree 同意协议后再试。"
             )
         print(f"ℹ️ 多线程分片直连回退至标准 HF 下载 ({e})...")
-        for cleanup_p in (temp_path, stage_file):
-            if cleanup_p and os.path.exists(cleanup_p):
-                with contextlib.suppress(Exception):
-                    os.remove(cleanup_p)
         from huggingface_hub import hf_hub_download
+        if dest_dir.startswith("/content/drive/") or dest_filename:
+            tmp_stage = "/tmp/.easycolab_hf_stage"
+            os.makedirs(tmp_stage, exist_ok=True)
+            fb_dl = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=tmp_stage, token=token or None)
+            if dest_dir.startswith("/content/drive/"):
+                _stream_file_to_drive_zero_cache(fb_dl, dest_path)
+                with contextlib.suppress(OSError):
+                    os.remove(fb_dl)
+                return dest_path
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            shutil.move(fb_dl, dest_path)
+            return dest_path
         return hf_hub_download(repo_id=repo_id, filename=filename, local_dir=dest_dir, token=token or None)
 
 
@@ -2936,13 +3014,15 @@ def _open_local_jupyter_ws_channel(kernel_id: str, session_id: str) -> Optional[
             f"Origin: http://127.0.0.1:8080\r\n\r\n"
         )
         sock.sendall(handshake.encode("ascii"))
-        buf = b""
-        while b"\r\n\r\n" not in buf and len(buf) < 8192:
-            chunk = sock.recv(1024)
-            if not chunk:
+        buf = bytearray()
+        while len(buf) < 8192:
+            b = sock.recv(1)
+            if not b:
                 break
-            buf += chunk
-        status_line = buf.split(b"\r\n", 1)[0]
+            buf.extend(b)
+            if buf.endswith(b"\r\n\r\n"):
+                break
+        status_line = bytes(buf).split(b"\r\n", 1)[0]
         if b" 101 " not in status_line:
             sock.close()
             return None
@@ -3084,7 +3164,10 @@ def _local_jupyter_ws_keepalive_loop():
                     last_exec_ts = 0.0
 
             now = time.time()
-            if ws_sock is not None and (now - last_exec_ts >= 30.0 or _JUPYTER_HB_WAKE_EVENT.is_set()):
+            wake_requested = _JUPYTER_HB_WAKE_EVENT.is_set()
+            if wake_requested:
+                _JUPYTER_HB_WAKE_EVENT.clear()
+            if ws_sock is not None and (now - last_exec_ts >= 30.0 or wake_requested):
                 if _send_jupyter_ws_execute_heartbeat(ws_sock, session_id):
                     last_exec_ts = now
                 else:
@@ -3105,7 +3188,6 @@ def _local_jupyter_ws_keepalive_loop():
             pass
 
         _JUPYTER_HB_WAKE_EVENT.wait(timeout=5.0)
-        _JUPYTER_HB_WAKE_EVENT.clear()
 
     if ws_sock is not None:
         try:
@@ -3281,6 +3363,21 @@ def _get_model_dirs(model_id: str) -> Tuple[Optional[str], str, str]:
     return ram_dir, nvme_dir, drive_dir
 
 
+_LEGACY_DRIVE_ROOTS_CACHE: Dict[str, Any] = {"ts": 0.0, "roots": []}
+
+
+def _get_existing_legacy_drive_roots() -> List[str]:
+    if not DRIVE_MOUNTED:
+        return []
+    now = time.time()
+    if (now - _LEGACY_DRIVE_ROOTS_CACHE["ts"]) < 60.0:
+        return list(_LEGACY_DRIVE_ROOTS_CACHE["roots"])
+    found = [r for r in LEGACY_DRIVE_MODEL_ROOTS if os.path.isdir(r)]
+    _LEGACY_DRIVE_ROOTS_CACHE["ts"] = now
+    _LEGACY_DRIVE_ROOTS_CACHE["roots"] = found
+    return found
+
+
 def _find_existing_model_file(model_id: str, fname: str, _allow_peer_share: bool = True) -> Optional[str]:
     """按速度优先级查找已存在的模型权重文件：1. /dev/shm 内存盘 -> 2. 本地 NVMe -> 3. Google Drive (含历史目录与跨模型共享编码器兼容)"""
     ram_dir, nvme_dir, drive_dir = _get_model_dirs(model_id)
@@ -3296,9 +3393,8 @@ def _find_existing_model_file(model_id: str, fname: str, _allow_peer_share: bool
     candidates.append(os.path.join(nvme_dir, fname))
     candidates.append(os.path.join(drive_dir, fname))
     if DRIVE_MOUNTED:
-        for leg_root in LEGACY_DRIVE_MODEL_ROOTS:
-            if os.path.isdir(leg_root):
-                candidates.append(os.path.join(leg_root, repo_sub, fname))
+        for leg_root in _get_existing_legacy_drive_roots():
+            candidates.append(os.path.join(leg_root, repo_sub, fname))
     for p in candidates:
         if os.path.exists(p) and os.path.getsize(p) > 64 * 1024:
             return p
@@ -3486,7 +3582,10 @@ def _get_cached_model_files_status(target_id: str) -> Dict[str, Any]:
         if not is_fresh:
             _trigger_bg_file_status_refresh(target_id)
         return snapshot
-    if MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+    if (
+        (globals().get("DRIVE_MOUNTED", False) or MODEL_DOWNLOAD_STATE["is_loading_vram"])
+        and "_fast_local_model_files_status" in globals()
+    ):
         _trigger_bg_file_status_refresh(target_id)
         return _fast_local_model_files_status(target_id)
     fresh = check_model_files_status(target_id)
@@ -3495,7 +3594,7 @@ def _get_cached_model_files_status(target_id: str) -> Dict[str, Any]:
     return fresh
 
 
-def _get_storage_metrics_dict(refresh_drive: bool = False) -> Dict[str, Any]:
+def _get_storage_metrics_dict(refresh_drive: bool = False, allow_drive_io: bool = True) -> Dict[str, Any]:
     """采集 Colab 实例系统内存 (RAM)、本地磁盘、/dev/shm 内存加速盘及 Google Drive 云盘指标 (单位 GB)"""
     ram_total_gb, ram_free_gb = _get_system_ram_gb()
     ram_used_gb = round(max(0.0, ram_total_gb - ram_free_gb), 1) if ram_total_gb > 0 else 0.0
@@ -3523,7 +3622,7 @@ def _get_storage_metrics_dict(refresh_drive: bool = False) -> Dict[str, Any]:
     now = time.time()
     _refresh_drive_mount_state()
     fg_busy = _is_foreground_drive_busy() if "_is_foreground_drive_busy" in globals() else False
-    if DRIVE_MOUNTED and (refresh_drive or ((not fg_busy or _CACHED_DRIVE_METRICS["ts"] <= 0.0) and (now - _CACHED_DRIVE_METRICS["ts"]) >= 30.0)):
+    if allow_drive_io and DRIVE_MOUNTED and (refresh_drive or ((not fg_busy or _CACHED_DRIVE_METRICS["ts"] <= 0.0) and (now - _CACHED_DRIVE_METRICS["ts"]) >= 30.0)):
         if os.path.exists("/content/drive/MyDrive"):
             try:
                 gu = shutil.disk_usage("/content/drive/MyDrive")
@@ -3555,7 +3654,7 @@ def _get_storage_metrics_dict(refresh_drive: bool = False) -> Dict[str, Any]:
     }
 
 
-def _sample_live_hardware_telemetry_once() -> Dict[str, Any]:
+def _sample_live_hardware_telemetry_once(allow_drive_io: bool = True) -> Dict[str, Any]:
     if not torch.cuda.is_available():
         gpu_name = "CPU Mode (未检测到 GPU)"
         cuda_avail = False
@@ -3578,7 +3677,7 @@ def _sample_live_hardware_telemetry_once() -> Dict[str, Any]:
         "vram_used_gb": used_gb,
         "cu_burn_rate_per_hour": cu_rate,
     }
-    snap.update(_get_storage_metrics_dict(refresh_drive=False))
+    snap.update(_get_storage_metrics_dict(refresh_drive=False, allow_drive_io=allow_drive_io))
     if "_poll_local_comfyui_runtime_quiet" in globals():
         _poll_local_comfyui_runtime_quiet()
     with _TELEMETRY_LOCK:
@@ -3589,9 +3688,14 @@ def _sample_live_hardware_telemetry_once() -> Dict[str, Any]:
 
 def _telemetry_sampler_loop():
     """独立后台线程以 2s 周期采样 GPU 显存/内存/磁盘指标，保证 HTTP 轮询非阻塞秒回"""
+    try:
+        # 先采集本地硬件指标（零 Drive FUSE I/O），确保开机毫秒级即可响应状态查询
+        _sample_live_hardware_telemetry_once(allow_drive_io=False)
+    except Exception:
+        pass
     while True:
         try:
-            _sample_live_hardware_telemetry_once()
+            _sample_live_hardware_telemetry_once(allow_drive_io=True)
             if not _is_foreground_drive_busy():
                 sel_id = SELECTED_MODEL_ID
                 with _TELEMETRY_LOCK:
@@ -3613,7 +3717,7 @@ def get_live_telemetry_snapshot() -> Dict[str, Any]:
     with _TELEMETRY_LOCK:
         if _CACHED_LIVE_TELEMETRY:
             return dict(_CACHED_LIVE_TELEMETRY)
-    return _sample_live_hardware_telemetry_once()
+    return _sample_live_hardware_telemetry_once(allow_drive_io=False)
 
 
 def get_gpu_status_dict(model_id: Optional[str] = None) -> Dict[str, Any]:
@@ -4201,7 +4305,8 @@ def download_model_weights_core(
         return True, msg
 
     except Exception as e:
-        err_msg = f"下载 {spec['name']} 权重出错: {str(e)}"
+        model_label = spec["name"] if isinstance(locals().get("spec"), dict) and "name" in spec else (model_id or SELECTED_MODEL_ID)
+        err_msg = f"下载 {model_label} 权重出错: {str(e)}"
         MODEL_DOWNLOAD_STATE["message"] = err_msg
         print(err_msg)
         return False, err_msg
@@ -4870,15 +4975,18 @@ def _reclaim_local_cache_space(
                 return True
         return False
 
-    def _has_drive_backup(repo_sub: str, rel_path: str, expected_sz: int) -> bool:
-        if not drive_ok or not repo_sub:
+    def _has_drive_backup(repo_sub: str, rel_path: str, expected_sz: int, local_path: str = "") -> bool:
+        if not drive_ok or not repo_sub or not os.path.ismount("/content/drive/MyDrive"):
             return False
+        local_real = os.path.realpath(local_path) if local_path else ""
         roots = [MODEL_BASE_ROOT] + [r for r in LEGACY_DRIVE_MODEL_ROOTS if os.path.isdir(r)]
         for rt in roots:
-            if not rt.startswith("/content/drive/") and MODEL_BASE_ROOT == rt and not drive_ok:
+            if not rt.startswith("/content/drive/"):
                 continue
             cand = os.path.join(rt, repo_sub, rel_path)
             try:
+                if local_real and os.path.realpath(cand) == local_real:
+                    continue
                 if os.path.isfile(cand) and os.path.getsize(cand) == expected_sz:
                     return True
             except OSError:
@@ -4940,7 +5048,7 @@ def _reclaim_local_cache_space(
                             st = os.stat(lp)
                         except OSError:
                             continue
-                        if _has_drive_backup(repo_sub, rel_p, st.st_size):
+                        if _has_drive_backup(repo_sub, rel_p, st.st_size, local_path=lp):
                             evictable.append((st.st_mtime, st.st_size, lp))
 
         evictable.sort(key=lambda item: item[0])
@@ -5216,6 +5324,7 @@ def _batch_pull_from_drive_fast(
                         if proc.poll() is None:
                             with contextlib.suppress(Exception):
                                 proc.kill()
+                                proc.wait(timeout=2.0)
                         raise GenerationAbortedError("已取消模型云盘预热")
 
                     now_t = time.time()
@@ -5249,6 +5358,7 @@ def _batch_pull_from_drive_fast(
                         if proc.poll() is None:
                             with contextlib.suppress(Exception):
                                 proc.kill()
+                                proc.wait(timeout=2.0)
                         break
 
                     if prog_start is not None and prog_end is not None:
@@ -5297,6 +5407,7 @@ def _batch_pull_from_drive_fast(
                 if proc is not None and proc.poll() is None:
                     with contextlib.suppress(Exception):
                         proc.kill()
+                        proc.wait(timeout=2.0)
                 shutil.rmtree(tmp_stage_dir, ignore_errors=True)
                 with contextlib.suppress(OSError):
                     if os.path.exists(list_file):
@@ -6185,6 +6296,7 @@ def _start_qwen_gguf_server(
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
 
@@ -7346,7 +7458,7 @@ def _enable_high_vram_optimizations(
                         if keyframes:
                             try:
                                 kf_sig = tuple(
-                                    (img.size, img.mode, img.tobytes()[:512]) for img in keyframes
+                                    (img.size, img.mode, hashlib.sha256(img.tobytes()).hexdigest()) for img in keyframes
                                 )
                             except Exception:
                                 kf_sig = id(keyframes)
@@ -8763,6 +8875,7 @@ def _try_adopt_running_comfyui():
                 break
 
     if not pub_url:
+        tunnel_proc = None
         try:
             cf_bin = _ensure_cloudflared_binary()
             tunnel_proc = subprocess.Popen(
@@ -8772,20 +8885,41 @@ def _try_adopt_running_comfyui():
                 text=True,
                 bufsize=1,
             )
-            COMFYUI_STATE["tunnel_proc"] = tunnel_proc
             cf_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-            if tunnel_proc.stdout is not None:
-                t_end = time.time() + 12.0
-                while time.time() < t_end:
-                    ln = tunnel_proc.stdout.readline()
-                    if not ln:
-                        break
-                    m = cf_re.search(ln)
-                    if m:
-                        pub_url = m.group(0)
-                        break
+            cf_url_box: List[str] = [""]
+            cf_ready = threading.Event()
+
+            def _drain_adopt_cf(proc: subprocess.Popen):
+                try:
+                    if proc.stdout is None:
+                        return
+                    for ln in proc.stdout:
+                        if not cf_url_box[0]:
+                            m = cf_re.search(ln)
+                            if m:
+                                cf_url_box[0] = m.group(0)
+                                cf_ready.set()
+                except Exception:
+                    pass
+                finally:
+                    cf_ready.set()
+
+            threading.Thread(target=_drain_adopt_cf, args=(tunnel_proc,), daemon=True).start()
+            cf_ready.wait(timeout=12.0)
+            pub_url = cf_url_box[0]
+            if pub_url:
+                COMFYUI_STATE["tunnel_proc"] = tunnel_proc
+            elif tunnel_proc.poll() is None:
+                tunnel_proc.terminate()
+                try:
+                    tunnel_proc.wait(timeout=2)
+                except Exception:
+                    tunnel_proc.kill()
+                    tunnel_proc.wait(timeout=2)
         except Exception:
-            pass
+            if tunnel_proc is not None and tunnel_proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    tunnel_proc.terminate()
 
     comfy_root, persist_root, _, label, _ = _resolve_comfyui_persistence_paths()
     _ensure_comfyui_beginner_assets(comfy_root, persist_root)
@@ -9243,18 +9377,22 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
     global _COMFY_BG_SYNC_STARTED
     touch_activity()
     _try_adopt_running_comfyui()
-    if COMFYUI_STATE["is_starting"]:
-        return True, "ComfyUI 正在部署启动中，请稍候..."
-    if COMFYUI_STATE["is_running"] and COMFYUI_STATE.get("public_url") and not force_restart:
-        return True, f"ComfyUI 已在运行: {COMFYUI_STATE['public_url']}"
+    need_stop = False
+    with COMFYUI_LOCK:
+        if COMFYUI_STATE["is_starting"]:
+            return True, "ComfyUI 正在部署启动中，请稍候..."
+        if COMFYUI_STATE["is_running"] and COMFYUI_STATE.get("public_url") and not force_restart:
+            return True, f"ComfyUI 已在运行: {COMFYUI_STATE['public_url']}"
+        need_stop = bool(force_restart and COMFYUI_STATE["is_running"])
+        COMFYUI_STATE["is_starting"] = True
+        COMFYUI_STATE["progress"] = 0.06
+        COMFYUI_STATE["status_message"] = "正在初始化 ComfyUI 环境与 Google Drive 持久化目录..."
 
-    if force_restart and COMFYUI_STATE["is_running"]:
+    if need_stop:
         stop_comfyui_core(sync_before_stop=True)
 
-    COMFYUI_STATE["is_starting"] = True
-    COMFYUI_STATE["progress"] = 0.06
-    COMFYUI_STATE["status_message"] = "正在初始化 ComfyUI 环境与 Google Drive 持久化目录..."
-
+    spawned_comfy_proc: Optional[subprocess.Popen] = None
+    spawned_tunnel_proc: Optional[subprocess.Popen] = None
     try:
         if unload_existing:
             COMFYUI_STATE["status_message"] = "正在释放现有常驻模型显存，为 ComfyUI 腾出完整 96GB 空间..."
@@ -9400,6 +9538,7 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
             text=True,
             bufsize=1,
         )
+        spawned_comfy_proc = comfy_proc
         COMFYUI_STATE["comfy_proc"] = comfy_proc
 
         def _forward_comfy_logs(proc: subprocess.Popen):
@@ -9443,6 +9582,7 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
             text=True,
             bufsize=1,
         )
+        spawned_tunnel_proc = tunnel_proc
         COMFYUI_STATE["tunnel_proc"] = tunnel_proc
 
         cf_url_box: List[str] = [""]
@@ -9489,7 +9629,18 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
 
         return True, ok_msg
     except Exception as e:
+        for orphan in (spawned_tunnel_proc, spawned_comfy_proc):
+            if orphan is not None and orphan.poll() is None:
+                with contextlib.suppress(Exception):
+                    orphan.terminate()
+                    try:
+                        orphan.wait(timeout=3)
+                    except Exception:
+                        orphan.kill()
+                        orphan.wait(timeout=2)
         err_msg = f"ComfyUI 启动出错: {e}"
+        COMFYUI_STATE["is_running"] = False
+        COMFYUI_STATE["public_url"] = ""
         COMFYUI_STATE["status_message"] = err_msg
         COMFYUI_STATE["progress"] = 0.0
         print(f"[ComfyUI] {err_msg}")
@@ -9513,11 +9664,24 @@ def download_comfyui_model_core(
     if COMFYUI_STATE["is_downloading_weight"]:
         return False, "当前已有 ComfyUI 权重正在下载中，请稍候"
 
-    clean_sub = re.sub(r"[^a-zA-Z0-9_.-]", "", (subfolder or "diffusion_models").strip()) or "diffusion_models"
+    raw_sub = (subfolder or "diffusion_models").strip()
+    clean_sub = re.sub(r"[^a-zA-Z0-9_-]", "", raw_sub)
+    if not clean_sub or clean_sub != raw_sub.replace(".", "") or ".." in raw_sub or "/" in raw_sub or "\\" in raw_sub:
+        if raw_sub in (".", "..") or ".." in raw_sub or "/" in raw_sub or "\\" in raw_sub:
+            return False, "非法的 ComfyUI 模型子目录名称"
+        clean_sub = clean_sub or "diffusion_models"
     comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
-    persist_sub = os.path.join(persist_root, "models", clean_sub)
+    persist_models_root = os.path.join(persist_root, "models")
+    os.makedirs(persist_models_root, exist_ok=True)
+    persist_sub = os.path.join(persist_models_root, clean_sub)
+    if os.path.commonpath([os.path.realpath(persist_models_root), os.path.realpath(persist_sub)]) != os.path.realpath(persist_models_root):
+        return False, "非法的 ComfyUI 模型子目录路径"
     os.makedirs(persist_sub, exist_ok=True)
-    local_sub = os.path.join(comfy_root, "models", clean_sub)
+    local_models_root = os.path.join(comfy_root, "models")
+    local_sub = os.path.join(local_models_root, clean_sub)
+    if os.path.isdir(local_models_root):
+        if os.path.commonpath([os.path.realpath(local_models_root), os.path.realpath(local_sub)]) != os.path.realpath(local_models_root):
+            return False, "非法的 ComfyUI 本地模型子目录路径"
     use_local_hot = False
     if os.path.isdir(comfy_root):
         if mode == "drive_symlink":
@@ -9539,13 +9703,23 @@ def download_comfyui_model_core(
     COMFYUI_STATE["is_downloading_weight"] = True
     COMFYUI_STATE["progress"] = 0.05
     try:
+        def _checked_weight_path(raw_name: str, fallback: str = "") -> Tuple[str, str]:
+            cand_name = os.path.basename((raw_name or "").replace("\\", "/").strip()) or fallback
+            if not cand_name or cand_name in (".", "..") or "/" in cand_name or "\\" in cand_name or "\x00" in cand_name:
+                raise ValueError(f"非法的权重文件名: {raw_name!r}")
+            dest_real = os.path.realpath(dest_dir)
+            target_path = os.path.join(dest_dir, cand_name)
+            target_real = os.path.realpath(os.path.join(dest_real, cand_name))
+            if os.path.commonpath([dest_real, target_real]) != dest_real or target_real == dest_real:
+                raise ValueError(f"非法的权重目标路径: {raw_name!r}")
+            return cand_name, target_path
+
         token = (hf_token or "").strip() or None
         hf_m = re.match(r"^https?://huggingface\.co/([^/]+/[^/]+)/(?:resolve|blob)/[^/]+/(.+?)(\?.*)?$", raw_src)
         if hf_m:
             repo_id = hf_m.group(1)
             rel_file = hf_m.group(2)
-            base_name = os.path.basename(filename.strip() or rel_file)
-            final_path = os.path.join(dest_dir, base_name)
+            base_name, final_path = _checked_weight_path(filename.strip() or rel_file)
             if os.path.islink(final_path):
                 with contextlib.suppress(OSError):
                     os.unlink(final_path)
@@ -9556,8 +9730,10 @@ def download_comfyui_model_core(
                 shutil.move(dl_path, final_path)
         elif raw_src.startswith("http://") or raw_src.startswith("https://"):
             url_path = urllib.parse.urlparse(raw_src).path
-            base_name = os.path.basename(filename.strip() or url_path) or f"model_{int(time.time())}.safetensors"
-            final_path = os.path.join(dest_dir, base_name)
+            base_name, final_path = _checked_weight_path(
+                filename.strip() or url_path,
+                fallback=f"model_{int(time.time())}.safetensors",
+            )
             if os.path.islink(final_path):
                 with contextlib.suppress(OSError):
                     os.unlink(final_path)
@@ -9568,31 +9744,38 @@ def download_comfyui_model_core(
                 headers["Authorization"] = f"Bearer {token}"
             req = urllib.request.Request(raw_src, headers=headers)
             tmp_p = final_path + ".part"
-            with urllib.request.build_opener(_StripAuthRedirectHandler()).open(req, timeout=120) as resp, open(tmp_p, "wb") as wf:
-                total_sz = int(resp.headers.get("Content-Length") or 0)
-                done_sz = 0
-                t0 = time.time()
-                last_log = 0.0
-                while True:
-                    chunk = resp.read(8 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    wf.write(chunk)
-                    done_sz += len(chunk)
-                    now_t = time.time()
-                    if total_sz > 0 and (now_t - last_log) >= 0.6:
-                        last_log = now_t
-                        pct = done_sz / float(total_sz)
-                        COMFYUI_STATE["progress"] = round(min(0.98, pct), 3)
-                        spd = (done_sz / (1024 ** 2)) / max(0.01, now_t - t0)
-                        print(f"{base_name}: {int(pct * 100)}%| {done_sz / (1024**3):.2f}G/{total_sz / (1024**3):.2f}G [{spd:.1f}MB/s]")
-            os.replace(tmp_p, final_path)
+            try:
+                with urllib.request.build_opener(_StripAuthRedirectHandler()).open(req, timeout=120) as resp, open(tmp_p, "wb") as wf:
+                    total_sz = int(resp.headers.get("Content-Length") or 0)
+                    done_sz = 0
+                    t0 = time.time()
+                    last_log = 0.0
+                    while True:
+                        chunk = resp.read(8 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        wf.write(chunk)
+                        done_sz += len(chunk)
+                        now_t = time.time()
+                        if total_sz > 0 and (now_t - last_log) >= 0.6:
+                            last_log = now_t
+                            pct = done_sz / float(total_sz)
+                            COMFYUI_STATE["progress"] = round(min(0.98, pct), 3)
+                            spd = (done_sz / (1024 ** 2)) / max(0.01, now_t - t0)
+                            print(f"{base_name}: {int(pct * 100)}%| {done_sz / (1024**3):.2f}G/{total_sz / (1024**3):.2f}G [{spd:.1f}MB/s]")
+                if total_sz > 0 and done_sz != total_sz:
+                    raise RuntimeError(f"下载不完整: 预期 {total_sz} 字节，实际 {done_sz} 字节")
+                os.replace(tmp_p, final_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(tmp_p):
+                        os.remove(tmp_p)
+                raise
         else:
             if not filename.strip():
                 return False, "填写 HuggingFace 仓库 ID (如 Comfy-Org/Wan_2.1_ComfyUI_repackaged) 时请同时填写文件路径"
             rel_file = filename.strip()
-            base_name = os.path.basename(rel_file)
-            final_path = os.path.join(dest_dir, base_name)
+            base_name, final_path = _checked_weight_path(rel_file)
             if os.path.islink(final_path):
                 with contextlib.suppress(OSError):
                     os.unlink(final_path)
@@ -10095,6 +10278,7 @@ def _run_qwen_llm_job(job_id: str, req: GenerateVideoRequest, target_llm_id: Opt
     token_chunks = 0
     last_ui_sync = 0.0
 
+    stream_exc: Optional[BaseException] = None
     try:
         for piece in streamer:
             if job_cancel_event.is_set() or ABORT_GENERATION_EVENT.is_set():
@@ -10125,8 +10309,12 @@ def _run_qwen_llm_job(job_id: str, req: GenerateVideoRequest, target_llm_id: Opt
                     else f"{model_label} 正在流式输出回复 ({elapsed_now}s{speed_tag})..."
                 )
                 touch_activity()
-    except Exception:
+    except queue.Empty:
         cancel_event.set()
+        stream_exc = RuntimeError(f"{model_label} 流式推理等待超时（未收到新 Token）")
+    except Exception as se:
+        cancel_event.set()
+        stream_exc = se
     finally:
         cancel_event.set()
 
@@ -10140,6 +10328,8 @@ def _run_qwen_llm_job(job_id: str, req: GenerateVideoRequest, target_llm_id: Opt
     gen_thread.join(timeout=10.0)
     if err_box[0] is not None:
         raise err_box[0]
+    if stream_exc is not None and not job_cancel_event.is_set() and not ABORT_GENERATION_EVENT.is_set():
+        raise stream_exc
 
     think_final = "".join(think_parts).strip()
     ans_final = "".join(ans_parts).strip()
@@ -10719,14 +10909,61 @@ def _verify_external_api_auth(request: Request, protocol: str = "openai") -> Opt
     )
 
 
+_MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+def _validate_public_http_url(url: str) -> str:
+    import ipaddress
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http/https image URLs are allowed")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Image URL missing hostname")
+    if host.lower() in ("localhost", "localhost.localdomain") or host.lower().endswith(".local"):
+        raise ValueError("Loopback/local image URLs are blocked")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve image host: {exc}") from exc
+    if not infos:
+        raise ValueError("Image host resolved to no addresses")
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        check_ip = mapped if mapped is not None else ip
+        if (
+            check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_link_local
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_unspecified
+        ):
+            raise ValueError("Non-public image URL target is blocked")
+    return url
+
+
+class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_public_http_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def _load_pil_from_url_or_b64(src: str) -> Optional[Image.Image]:
     if not src:
         return None
     src = src.strip()
     if src.startswith("http://") or src.startswith("https://"):
+        _validate_public_http_url(src)
         req = urllib.request.Request(src, headers={"User-Agent": "Qwen3.8-API-Gateway/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return Image.open(io.BytesIO(resp.read())).convert("RGB")
+        opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+        with opener.open(req, timeout=15) as resp:
+            raw = resp.read(_MAX_REMOTE_IMAGE_BYTES + 1)
+            if len(raw) > _MAX_REMOTE_IMAGE_BYTES:
+                raise ValueError(f"Remote image exceeds {_MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)}MB limit")
+            return Image.open(io.BytesIO(raw)).convert("RGB")
     return decode_base64_image(src)
 
 
@@ -10796,6 +11033,18 @@ class _IncrementalQwenStreamParser:
 
         while self.buf:
             if self.in_tool_call:
+                close_idx = self.buf.find("</tool_call>")
+                if close_idx != -1:
+                    end_pos = close_idx + len("</tool_call>")
+                    self.tool_raw += self.buf[:end_pos]
+                    self.buf = self.buf[end_pos:].lstrip("\n")
+                    self.in_tool_call = False
+                    continue
+                lt = self.buf.rfind("<")
+                if lt != -1 and len(self.buf) - lt < 14 and "</tool_call>".startswith(self.buf[lt:]):
+                    self.tool_raw += self.buf[:lt]
+                    self.buf = self.buf[lt:]
+                    break
                 self.tool_raw += self.buf
                 self.buf = ""
                 break
@@ -10825,24 +11074,24 @@ class _IncrementalQwenStreamParser:
                 events.append(("thinking", self.buf))
                 self.buf = ""
             else:
-                if self.buf.lstrip().startswith("<think>"):
-                    idx = self.buf.find("<think>")
-                    before = self.buf[:idx]
+                think_idx = self.buf.find("<think>")
+                tc_idx = self.buf.find("<tool_call>")
+                if think_idx != -1 and (tc_idx == -1 or think_idx < tc_idx):
+                    before = self.buf[:think_idx]
                     if before:
                         events.append(("text", before))
-                    self.buf = self.buf[idx + len("<think>"):]
+                    self.buf = self.buf[think_idx + len("<think>"):]
                     self.in_thinking = True
                     continue
 
-                tc_idx = self.buf.find("<tool_call>")
                 if tc_idx != -1:
                     before = self.buf[:tc_idx]
                     if before:
                         events.append(("text", before))
-                    self.tool_raw += self.buf[tc_idx:]
-                    self.buf = ""
+                    self.tool_raw += "<tool_call>"
+                    self.buf = self.buf[tc_idx + len("<tool_call>"):]
                     self.in_tool_call = True
-                    break
+                    continue
 
                 lt = self.buf.rfind("<")
                 if lt != -1 and len(self.buf) - lt < 14 and (
@@ -10899,7 +11148,10 @@ def _normalize_to_hf_messages_and_images(
 
         if role == "tool":
             txt = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-            hf_messages.append({"role": "tool", "content": txt})
+            tool_msg: Dict[str, Any] = {"role": "tool", "content": txt}
+            if msg.get("tool_call_id"):
+                tool_msg["tool_call_id"] = str(msg["tool_call_id"])
+            hf_messages.append(tool_msg)
             continue
 
         blocks: List[Dict[str, Any]] = []
@@ -10934,12 +11186,38 @@ def _normalize_to_hf_messages_and_images(
                     tc_str = json.dumps({"name": part.get("name", ""), "arguments": part.get("input", {})}, ensure_ascii=False)
                     blocks.append({"type": "text", "text": f"<tool_call>\n{tc_str}\n</tool_call>"})
                 elif ptype == "tool_result":
+                    if blocks:
+                        hf_messages.append({"role": role, "content": blocks})
+                        blocks = []
                     tr_content = part.get("content", "")
+                    tr_blocks: List[Dict[str, Any]] = []
                     if isinstance(tr_content, list):
-                        tr_txt = "\n".join(x.get("text", "") for x in tr_content if isinstance(x, dict))
+                        for x in tr_content:
+                            if not isinstance(x, dict):
+                                continue
+                            xtype = x.get("type", "")
+                            if xtype == "text":
+                                tr_blocks.append({"type": "text", "text": str(x.get("text", ""))})
+                            elif xtype == "image":
+                                src = x.get("source", {})
+                                im = None
+                                if isinstance(src, dict):
+                                    if src.get("type") == "base64":
+                                        im = decode_base64_image(src.get("data", ""))
+                                    elif src.get("type") == "url":
+                                        im = _load_pil_from_url_or_b64(src.get("url", ""))
+                                if im is not None:
+                                    pil_images.append(im)
+                                    tr_blocks.append({"type": "image", "image": im})
+                        tr_val: Any = tr_blocks if any(b.get("type") == "image" for b in tr_blocks) else "\n".join(
+                            b.get("text", "") for b in tr_blocks
+                        )
                     else:
-                        tr_txt = str(tr_content)
-                    hf_messages.append({"role": "tool", "content": tr_txt})
+                        tr_val = str(tr_content)
+                    tr_msg: Dict[str, Any] = {"role": "tool", "content": tr_val}
+                    if part.get("tool_use_id"):
+                        tr_msg["tool_call_id"] = str(part["tool_use_id"])
+                    hf_messages.append(tr_msg)
 
         # OpenAI assistant historical tool_calls
         if role == "assistant" and msg.get("tool_calls"):
@@ -11340,7 +11618,9 @@ def _prepare_qwen_streamer_generation(
 ):
     """构建 Qwen3.8 (GGUF 或 BF16 Transformers) 后台流式推理任务并返回 (streamer, prompt_tokens, start_in_thinking, gen_thread, err_box, cancel_event)"""
     bundle = _get_qwen_llm_bundle(preferred_model_id=preferred_model_id)
-    if bundle is not None and bundle.get("backend") == "gguf":
+    if bundle is None:
+        raise RuntimeError("当前大语言模型已被卸载或尚未加载至显存，请重新加载后再试。")
+    if bundle.get("backend") == "gguf":
         return _prepare_gguf_streamer_generation(
             bundle=bundle,
             hf_messages=hf_messages,
@@ -11516,24 +11796,27 @@ def attach_macos_api_routes(app: FastAPI):
 
     @app.get("/minimax_api/hf_trending")
     def api_hf_trending(
+        request: Request,
         category: str = "all",
         limit: int = 12,
         hf_token: str = "",
         force_refresh: bool = False,
         search_query: str = "",
     ):
+        eff_token = (request.headers.get("X-HF-Token") or hf_token or "").strip()
         items = fetch_hf_trending_models_core(
             category=category,
             limit=limit,
-            hf_token=hf_token,
+            hf_token=eff_token,
             force_refresh=force_refresh,
             search_query=search_query,
         )
         return {"ok": True, "category": category, "search_query": search_query, "models": items}
 
     @app.get("/minimax_api/hf_model_detail")
-    def api_hf_model_detail(repo_id: str = "", hf_token: str = ""):
-        return fetch_hf_model_detail_core(repo_id=repo_id, hf_token=hf_token)
+    def api_hf_model_detail(request: Request, repo_id: str = "", hf_token: str = ""):
+        eff_token = (request.headers.get("X-HF-Token") or hf_token or "").strip()
+        return fetch_hf_model_detail_core(repo_id=repo_id, hf_token=eff_token)
 
     @app.post("/minimax_api/custom_model/register")
     def api_register_custom_model(req: RegisterCustomModelRequest):
@@ -11683,10 +11966,14 @@ def attach_macos_api_routes(app: FastAPI):
 
         print(f"[OpenAI API] POST /v1/chat/completions | model={req_model} | backend={bundle.get('backend')} | stream={stream} | thinking={enable_thinking}")
 
-        hf_messages, pil_images = _normalize_to_hf_messages_and_images(body.get("messages", []), protocol="openai")
+        import asyncio
+        hf_messages, pil_images = await asyncio.to_thread(
+            _normalize_to_hf_messages_and_images, body.get("messages", []), protocol="openai"
+        )
         hf_tools = _normalize_hf_tools(body.get("tools"), protocol="openai")
 
-        streamer, prompt_tokens, start_in_thinking, gen_thread, err_box, cancel_event = _prepare_qwen_streamer_generation(
+        streamer, prompt_tokens, start_in_thinking, gen_thread, err_box, cancel_event = await asyncio.to_thread(
+            _prepare_qwen_streamer_generation,
             hf_messages=hf_messages,
             pil_images=pil_images,
             hf_tools=hf_tools,
@@ -11706,30 +11993,34 @@ def attach_macos_api_routes(app: FastAPI):
         created_ts = int(time.time())
 
         if not stream:
-            parser = _IncrementalQwenStreamParser(start_in_thinking=start_in_thinking)
-            think_parts: List[str] = []
-            text_parts: List[str] = []
-            out_chunks = 0
-            with _ActiveApiStreamGuard():
-                try:
-                    for piece in streamer:
-                        out_chunks += 1
-                        if out_chunks % 64 == 0:
-                            touch_activity()
-                        for kind, val in parser.feed(piece):
-                            if kind == "thinking":
-                                think_parts.append(val)
-                            elif kind == "text":
-                                text_parts.append(val)
-                finally:
-                    cancel_event.set()
-            tail_events, tool_calls = parser.finish()
-            for kind, val in tail_events:
-                if kind == "thinking":
-                    think_parts.append(val)
-                elif kind == "text":
-                    text_parts.append(val)
-            gen_thread.join(timeout=5.0)
+            def _collect_openai_non_stream():
+                parser = _IncrementalQwenStreamParser(start_in_thinking=start_in_thinking)
+                think_parts: List[str] = []
+                text_parts: List[str] = []
+                out_chunks = 0
+                with _ActiveApiStreamGuard():
+                    try:
+                        for piece in streamer:
+                            out_chunks += 1
+                            if out_chunks % 64 == 0:
+                                touch_activity()
+                            for kind, val in parser.feed(piece):
+                                if kind == "thinking":
+                                    think_parts.append(val)
+                                elif kind == "text":
+                                    text_parts.append(val)
+                    finally:
+                        cancel_event.set()
+                tail_events, tool_calls = parser.finish()
+                for kind, val in tail_events:
+                    if kind == "thinking":
+                        think_parts.append(val)
+                    elif kind == "text":
+                        text_parts.append(val)
+                gen_thread.join(timeout=5.0)
+                return think_parts, text_parts, tool_calls, out_chunks
+
+            think_parts, text_parts, tool_calls, out_chunks = await asyncio.to_thread(_collect_openai_non_stream)
             if err_box[0] is not None:
                 return JSONResponse(status_code=500, content={"error": {"message": str(err_box[0]), "type": "server_error"}})
 
@@ -11822,6 +12113,18 @@ def attach_macos_api_routes(app: FastAPI):
                 finally:
                     cancel_event.set()
 
+            if err_box[0] is not None:
+                err_chunk = {
+                    "error": {
+                        "message": str(err_box[0]),
+                        "type": "server_error",
+                        "code": "generation_error",
+                    }
+                }
+                yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
             if tool_calls:
                 tc_deltas = [
                     {
@@ -11907,25 +12210,38 @@ def attach_macos_api_routes(app: FastAPI):
         n = max(1, min(4, int(body.get("n", 1))))
         steps = int(body.get("steps") or (8 if img_target_id == "z_image_turbo" else 40))
 
-        results = []
-        with GPU_LOCK:
-            for _ in range(n):
-                cur_seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-                if img_target_id == "minimax_h3_image":
-                    img = run_minimax_h3_image_inference(
-                        active_pipe=img_pipe,
-                        prompt=prompt,
-                        width=w,
-                        height=h,
-                        seed=cur_seed,
-                    )
-                elif img_target_id == "z_image_turbo":
-                    img = img_pipe(prompt=prompt, width=w, height=h, num_inference_steps=steps, seed=cur_seed, rand_device="cuda")
-                else:
-                    img = img_pipe(prompt=prompt, negative_prompt=" ", width=w, height=h, num_inference_steps=steps, seed=cur_seed)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                results.append({"b64_json": base64.b64encode(buf.getvalue()).decode("ascii")})
+        import asyncio
+
+        def _run_openai_images_sync():
+            out_results = []
+            with GPU_LOCK:
+                rt_entry = LOADED_RUNTIMES.get(img_target_id)
+                if not rt_entry or rt_entry.get("pipeline") is None:
+                    raise RuntimeError("所选图像模型已被卸载，请重新加载至显存。")
+                active_img_pipe = rt_entry["pipeline"]
+                for _ in range(n):
+                    cur_seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+                    if img_target_id == "minimax_h3_image":
+                        img = run_minimax_h3_image_inference(
+                            active_pipe=active_img_pipe,
+                            prompt=prompt,
+                            width=w,
+                            height=h,
+                            seed=cur_seed,
+                        )
+                    elif img_target_id == "z_image_turbo":
+                        img = active_img_pipe(prompt=prompt, width=w, height=h, num_inference_steps=steps, seed=cur_seed, rand_device="cuda")
+                    else:
+                        img = active_img_pipe(prompt=prompt, negative_prompt=" ", width=w, height=h, num_inference_steps=steps, seed=cur_seed)
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    out_results.append({"b64_json": base64.b64encode(buf.getvalue()).decode("ascii")})
+            return out_results
+
+        try:
+            results = await asyncio.to_thread(_run_openai_images_sync)
+        except Exception as img_exc:
+            return JSONResponse(status_code=500, content={"error": {"message": str(img_exc), "type": "server_error"}})
         return {"created": int(time.time()), "data": results}
 
     # --------------------------------------------------------------------------
@@ -11936,6 +12252,7 @@ def attach_macos_api_routes(app: FastAPI):
     @app.post("/messages/count_tokens")
     @app.post("/v1/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request):
+        import asyncio
         auth_err = _verify_external_api_auth(request, protocol="anthropic")
         if auth_err:
             return auth_err
@@ -11943,7 +12260,7 @@ def attach_macos_api_routes(app: FastAPI):
         body = await request.json()
         raw_txt = json.dumps(body.get("messages", []), ensure_ascii=False)
         bundle = _get_qwen_llm_bundle(preferred_model_id=str(body.get("model") or ""))
-        toks = _count_bundle_tokens(bundle, raw_txt)
+        toks = await asyncio.to_thread(_count_bundle_tokens, bundle, raw_txt)
         return {"input_tokens": toks}
 
     @app.post("/v1/messages")
@@ -11987,14 +12304,17 @@ def attach_macos_api_routes(app: FastAPI):
 
         print(f"[Anthropic API] POST /v1/messages | model={req_model} | backend={bundle.get('backend')} | stream={stream} | thinking={enable_thinking}")
 
-        hf_messages, pil_images = _normalize_to_hf_messages_and_images(
+        import asyncio
+        hf_messages, pil_images = await asyncio.to_thread(
+            _normalize_to_hf_messages_and_images,
             body.get("messages", []),
             system_prompt=body.get("system"),
             protocol="anthropic",
         )
         hf_tools = _normalize_hf_tools(body.get("tools"), protocol="anthropic")
 
-        streamer, prompt_tokens, start_in_thinking, gen_thread, err_box, cancel_event = _prepare_qwen_streamer_generation(
+        streamer, prompt_tokens, start_in_thinking, gen_thread, err_box, cancel_event = await asyncio.to_thread(
+            _prepare_qwen_streamer_generation,
             hf_messages=hf_messages,
             pil_images=pil_images,
             hf_tools=hf_tools,
@@ -12012,30 +12332,34 @@ def attach_macos_api_routes(app: FastAPI):
         msg_id = f"msg_{uuid.uuid4().hex[:22]}"
 
         if not stream:
-            parser = _IncrementalQwenStreamParser(start_in_thinking=start_in_thinking)
-            think_parts: List[str] = []
-            text_parts: List[str] = []
-            out_chunks = 0
-            with _ActiveApiStreamGuard():
-                try:
-                    for piece in streamer:
-                        out_chunks += 1
-                        if out_chunks % 64 == 0:
-                            touch_activity()
-                        for kind, val in parser.feed(piece):
-                            if kind == "thinking":
-                                think_parts.append(val)
-                            elif kind == "text":
-                                text_parts.append(val)
-                finally:
-                    cancel_event.set()
-            tail_events, tool_calls = parser.finish()
-            for kind, val in tail_events:
-                if kind == "thinking":
-                    think_parts.append(val)
-                elif kind == "text":
-                    text_parts.append(val)
-            gen_thread.join(timeout=5.0)
+            def _collect_anthropic_non_stream():
+                parser = _IncrementalQwenStreamParser(start_in_thinking=start_in_thinking)
+                think_parts: List[str] = []
+                text_parts: List[str] = []
+                out_chunks = 0
+                with _ActiveApiStreamGuard():
+                    try:
+                        for piece in streamer:
+                            out_chunks += 1
+                            if out_chunks % 64 == 0:
+                                touch_activity()
+                            for kind, val in parser.feed(piece):
+                                if kind == "thinking":
+                                    think_parts.append(val)
+                                elif kind == "text":
+                                    text_parts.append(val)
+                    finally:
+                        cancel_event.set()
+                tail_events, tool_calls = parser.finish()
+                for kind, val in tail_events:
+                    if kind == "thinking":
+                        think_parts.append(val)
+                    elif kind == "text":
+                        text_parts.append(val)
+                gen_thread.join(timeout=5.0)
+                return think_parts, text_parts, tool_calls
+
+            think_parts, text_parts, tool_calls = await asyncio.to_thread(_collect_anthropic_non_stream)
             if err_box[0] is not None:
                 return JSONResponse(
                     status_code=500,
@@ -12182,6 +12506,13 @@ def attach_macos_api_routes(app: FastAPI):
                 finally:
                     cancel_event.set()
 
+            if err_box[0] is not None:
+                yield _anthropic_sse_event(
+                    "error",
+                    {"type": "error", "error": {"type": "api_error", "message": str(err_box[0])}},
+                )
+                return
+
             if active_block_type is not None:
                 if active_block_type == "thinking":
                     yield _anthropic_sse_event(
@@ -12264,20 +12595,27 @@ def attach_macos_api_routes(app: FastAPI):
         should_spawn = False
         with _MODEL_TASK_DISPATCH_LOCK:
             if not MODEL_DOWNLOAD_STATE["is_downloading"]:
-                MODEL_DOWNLOAD_STATE["is_downloading"] = True
-                MODEL_DOWNLOAD_STATE["progress"] = 0.02
-                MODEL_DOWNLOAD_STATE["message"] = (
-                    f"正在为 {MODEL_CATALOG[target_id]['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
-                )
-                should_spawn = True
+                spec_entry = MODEL_CATALOG.get(target_id)
+                if spec_entry is not None:
+                    MODEL_DOWNLOAD_STATE["is_downloading"] = True
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.02
+                    MODEL_DOWNLOAD_STATE["message"] = (
+                        f"正在为 {spec_entry['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
+                    )
+                    should_spawn = True
         if should_spawn:
-            t = threading.Thread(
-                target=download_model_weights_core,
-                args=(target_id, req.hf_token),
-                kwargs={"_preclaimed": True},
-                daemon=True,
-            )
-            t.start()
+            try:
+                t = threading.Thread(
+                    target=download_model_weights_core,
+                    args=(target_id, req.hf_token),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                )
+                t.start()
+            except Exception as spawn_err:
+                with _MODEL_TASK_DISPATCH_LOCK:
+                    MODEL_DOWNLOAD_STATE["is_downloading"] = False
+                    MODEL_DOWNLOAD_STATE["message"] = f"启动下载线程失败: {spawn_err}"
         return get_gpu_status_dict(model_id=target_id)
 
     @app.post("/minimax_api/load_model")
@@ -12300,18 +12638,25 @@ def attach_macos_api_routes(app: FastAPI):
         should_spawn = False
         with _MODEL_TASK_DISPATCH_LOCK:
             if not MODEL_DOWNLOAD_STATE["is_loading_vram"]:
-                MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
-                MODEL_DOWNLOAD_STATE["progress"] = 0.04
-                MODEL_DOWNLOAD_STATE["message"] = f"正在准备装载 {MODEL_CATALOG[target_id]['name']}..."
-                should_spawn = True
+                spec_entry = MODEL_CATALOG.get(target_id)
+                if spec_entry is not None:
+                    MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
+                    MODEL_DOWNLOAD_STATE["progress"] = 0.04
+                    MODEL_DOWNLOAD_STATE["message"] = f"正在准备装载 {spec_entry['name']}..."
+                    should_spawn = True
         if should_spawn:
-            t = threading.Thread(
-                target=load_model_to_vram_core,
-                args=(target_id, req.precision_mode, req.offload_mode, req.hf_token, req.context_length),
-                kwargs={"_preclaimed": True},
-                daemon=True,
-            )
-            t.start()
+            try:
+                t = threading.Thread(
+                    target=load_model_to_vram_core,
+                    args=(target_id, req.precision_mode, req.offload_mode, req.hf_token, req.context_length),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                )
+                t.start()
+            except Exception as spawn_err:
+                with _MODEL_TASK_DISPATCH_LOCK:
+                    MODEL_DOWNLOAD_STATE["is_loading_vram"] = False
+                    MODEL_DOWNLOAD_STATE["message"] = f"启动加载线程失败: {spawn_err}"
         return get_gpu_status_dict(model_id=target_id)
 
     @app.post("/minimax_api/unload_model")
@@ -12406,6 +12751,15 @@ def attach_macos_api_routes(app: FastAPI):
 
         is_llm_req = _is_llm_model_id(target_model_id)
         batch_count = 1 if is_llm_req else max(1, min(8, int(getattr(req, "batch_count", 1) or 1)))
+        # 控制历史任务表上限，避免长周期运行无限增长
+        if len(JOBS) > 200:
+            finished_ids = [
+                jid for jid, j in JOBS.items()
+                if j.get("status") not in ("queued", "running")
+            ]
+            for old_jid in finished_ids[:max(0, len(JOBS) - 150)]:
+                JOBS.pop(old_jid, None)
+                _JOB_CANCEL_EVENTS.pop(old_jid, None)
         job_id = uuid.uuid4().hex[:12]
         _JOB_CANCEL_EVENTS[job_id] = threading.Event()
         JOBS[job_id] = {
@@ -12451,18 +12805,20 @@ def attach_macos_api_routes(app: FastAPI):
         touch_activity()
         _refresh_drive_mount_state()
         safe_name = os.path.basename(filename)
+        if not safe_name or safe_name in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid media filename")
         file_path = os.path.join(DEFAULT_OUTPUT_DIR, safe_name)
-        if not os.path.exists(file_path):
+        if not os.path.isfile(file_path):
             local_fallback = os.path.join(os.getcwd(), "outputs", safe_name)
-            if os.path.exists(local_fallback):
+            if os.path.isfile(local_fallback):
                 file_path = local_fallback
-        if not os.path.exists(file_path) and DRIVE_MOUNTED:
+        if not os.path.isfile(file_path) and DRIVE_MOUNTED:
             for leg_out in LEGACY_DRIVE_OUTPUT_DIRS:
                 alt_path = os.path.join(leg_out, safe_name)
-                if os.path.exists(alt_path):
+                if os.path.isfile(alt_path):
                     file_path = alt_path
                     break
-        if not os.path.exists(file_path):
+        if not os.path.isfile(file_path):
             raise HTTPException(status_code=404, detail="Media file not found")
         ext = os.path.splitext(safe_name)[1].lower()
         mime = (
@@ -12549,11 +12905,16 @@ def attach_macos_api_routes(app: FastAPI):
         for base_out in (os.path.join(comfy_root, "output"), os.path.join(persist_root, "output")):
             if not os.path.isdir(base_out):
                 continue
-            cand = os.path.normpath(os.path.join(base_out, rel_path))
-            if not os.path.abspath(cand).startswith(os.path.abspath(base_out)):
+            base_real = os.path.realpath(base_out)
+            cand_real = os.path.realpath(os.path.join(base_real, rel_path))
+            try:
+                in_base = os.path.commonpath([base_real, cand_real]) == base_real and cand_real != base_real
+            except ValueError:
+                in_base = False
+            if not in_base:
                 raise HTTPException(status_code=400, detail="Invalid output path")
-            if os.path.isfile(cand):
-                safe_name = os.path.basename(cand)
+            if os.path.isfile(cand_real):
+                safe_name = os.path.basename(cand_real)
                 ext = os.path.splitext(safe_name)[1].lower()
                 mime = (
                     "image/png" if ext == ".png"
@@ -12563,7 +12924,7 @@ def attach_macos_api_routes(app: FastAPI):
                     else "video/webm" if ext == ".webm"
                     else "video/mp4"
                 )
-                return FileResponse(cand, media_type=mime, filename=safe_name)
+                return FileResponse(cand_real, media_type=mime, filename=safe_name)
         raise HTTPException(status_code=404, detail="ComfyUI output file not found")
 
 
@@ -12851,7 +13212,7 @@ def create_ui() -> gr.Blocks:
                 with gr.Accordion("🗂️ 本次会话历史生成记录 / Session History", open=False):
                     history_gallery = gr.Gallery(
                         label="已生成的视频文件",
-                        value=get_history_videos(DEFAULT_OUTPUT_DIR),
+                        value=[] if DRIVE_MOUNTED else get_history_videos(DEFAULT_OUTPUT_DIR),
                         columns=3,
                         height=240,
                     )
@@ -13068,6 +13429,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop_server)
+    print("🚀 [启动] 正在拉起本地鉴权网关与多模型 API 服务...", flush=True)
     with ingress_ctx:
         ui = create_ui()
         ui.queue()
@@ -13076,6 +13438,7 @@ if __name__ == "__main__":
             inline=False, prevent_thread_lock=True, css=CUSTOM_CSS,
         )
         attach_macos_api_routes(app)
+        print("🌐 [启动] 本地服务已就绪，正在建立 Gradio 公网加密隧道...", flush=True)
         tunnel = networking.setup_tunnel(
             local_host="127.0.0.1", local_port=GRADIO_INGRESS, share_token=ui.share_token,
             share_server_address=None, share_server_tls_certificate=None,

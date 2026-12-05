@@ -1036,6 +1036,8 @@ class MediaPreviewWidget(QFrame):
     def stop_video(self) -> None:
         if self.player is not None:
             self.player.stop()
+            # Release the underlying file handle on Windows so delete/overwrite never hits WinError 32
+            self.player.setSource(QUrl())
 
     def toggle_play_pause(self) -> None:
         if self.player is None:

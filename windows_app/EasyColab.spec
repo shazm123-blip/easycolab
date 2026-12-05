@@ -69,7 +69,7 @@ if sys.platform == "win32":
         win_version_info = None
 
 datas = []
-for res_name in ("VERSION", "app.py", "runtime_auth.py", "colab_bridge.py", "EasyColab_Server.ipynb", "requirements.txt"):
+for res_name in ("VERSION", "app.py", "runtime_auth.py", "comfy_local_proxy.py", "colab_bridge.py", "EasyColab_Server.ipynb", "requirements.txt"):
     src = PROJECT_ROOT / res_name
     if src.exists():
         datas.append((str(src), "."))

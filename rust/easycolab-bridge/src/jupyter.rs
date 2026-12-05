@@ -298,10 +298,10 @@ pub async fn drain_ws_frames(ws: &mut WsStream, wait_s: f64, stop_on_msg_id: &st
     let deadline = Instant::now() + Duration::from_secs_f64(wait_s.max(0.05));
     loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return true;
+            return stop_on_msg_id.is_empty();
         };
         if rem.is_zero() {
-            return true;
+            return stop_on_msg_id.is_empty();
         }
         let step = rem.min(Duration::from_secs(1));
         match tokio::time::timeout(step, ws.next()).await {
@@ -336,7 +336,12 @@ pub async fn drain_ws_frames(ws: &mut WsStream, wait_s: f64, stop_on_msg_id: &st
                 _ => {}
             },
             Ok(Some(Err(_))) | Ok(None) => return false,
-            Err(_) => return true,
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    return stop_on_msg_id.is_empty();
+                }
+                continue;
+            }
         }
     }
 }
@@ -369,26 +374,28 @@ pub async fn send_proxy_ws_heartbeat(
         }),
     );
 
-    if tokio::time::timeout(
-        Duration::from_secs(10),
-        ws.send(Message::Ping(b"easycolab".to_vec().into())),
-    )
-    .await
-    .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ws.send(Message::Ping(b"easycolab".to_vec().into())),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
         return false;
     }
     let payload_str = match serde_json::to_string(&msg) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    if tokio::time::timeout(
-        Duration::from_secs(10),
-        ws.send(Message::Text(payload_str.into())),
-    )
-    .await
-    .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ws.send(Message::Text(payload_str.into())),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
         return false;
     }
     drain_ws_frames(ws, 2.0, &msg_id).await
@@ -410,12 +417,14 @@ pub async fn execute_code_on_kernel(
     handle_dfs_hook: bool,
     timeout_s: u64,
 ) -> Result<Vec<KernelOutputItem>> {
-    let mut ws = open_colab_proxy_ws(session, kernel_id, 20.0).await?;
     let sid = session
         .session_id
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let mut ws_session = session.clone();
+    ws_session.session_id = Some(sid.clone());
+    let mut ws = open_colab_proxy_ws(&ws_session, kernel_id, 20.0).await?;
     let msg_id = Uuid::new_v4().simple().to_string();
 
     let exec_msg = build_jupyter_msg(
@@ -438,6 +447,7 @@ pub async fn execute_code_on_kernel(
         .await?;
 
     let mut outputs = Vec::new();
+    let mut saw_execute_reply = false;
     let deadline = Instant::now() + Duration::from_secs(timeout_s);
 
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
@@ -451,7 +461,10 @@ pub async fn execute_code_on_kernel(
                 ws.close().await;
                 return Err(anyhow!("WebSocket error during execute: {e}"));
             }
-            Ok(None) => break,
+            Ok(None) => {
+                ws.close().await;
+                return Err(anyhow!("WebSocket closed before execute_reply"));
+            }
             Err(_) => continue,
         };
 
@@ -460,7 +473,10 @@ pub async fn execute_code_on_kernel(
                 let _ = ws.send(Message::Pong(p)).await;
                 continue;
             }
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                ws.close().await;
+                return Err(anyhow!("WebSocket received Close frame before execute_reply"));
+            }
             _ => {}
         }
 
@@ -618,12 +634,18 @@ pub async fn execute_code_on_kernel(
                         .await;
                 }
             }
-            "execute_reply" => break,
+            "execute_reply" => {
+                saw_execute_reply = true;
+                break;
+            }
             _ => {}
         }
     }
 
     ws.close().await;
+    if !saw_execute_reply {
+        return Err(anyhow!("Kernel execution timed out after {timeout_s}s waiting for execute_reply"));
+    }
     Ok(outputs)
 }
 

@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -59,6 +60,9 @@ enum class AppTab(val index: Int) {
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     internal val appContext: Context = application.applicationContext
+    init {
+        LanguageManager.init(appContext)
+    }
     internal val prefs = appContext.getSharedPreferences("easycolab_prefs", Context.MODE_PRIVATE)
     internal val bridge = ColabNativeBridge.getInstance(appContext)
 
@@ -84,17 +88,75 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var colabServerURL by mutableStateOf(prefs.getString("colabServerURL", "") ?: "")
         private set
 
+    private fun loadAdminPasswordsMap(): MutableMap<String, String> {
+        val rawStored = prefs.getString("adminPasswordsByURL", "{}") ?: "{}"
+        val raw = bridge.decryptSecretString(rawStored).ifEmpty { "{}" }
+        val result = mutableMapOf<String, String>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "")
+                if (k.isNotEmpty() && v.isNotEmpty()) result[k] = v
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    var adminPassword by mutableStateOf(
+        run {
+            val norm = (prefs.getString("colabServerURL", "") ?: "").trim().trimEnd('/')
+            if (norm.isEmpty()) "" else loadAdminPasswordsMap()[norm] ?: ""
+        }
+    )
+        private set
+
     fun updateColabServerURL(url: String) {
         colabServerURL = url
         prefs.edit().putString("colabServerURL", url).apply()
+        val norm = url.trim().trimEnd('/')
+        if (norm.isNotEmpty()) {
+            val saved = loadAdminPasswordsMap()[norm]
+            if (!saved.isNullOrEmpty() && adminPassword != saved) {
+                adminPassword = saved
+            }
+        }
     }
 
-    var hfToken by mutableStateOf(prefs.getString("hfToken", "") ?: "")
+    fun updateAdminPassword(password: String) {
+        adminPassword = password
+        val norm = normalizedBaseURL
+        if (norm.isEmpty()) return
+        val map = loadAdminPasswordsMap()
+        if (password.isEmpty()) map.remove(norm) else map[norm] = password
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v)
+        prefs.edit().putString("adminPasswordsByURL", bridge.encryptSecretString(obj.toString())).apply()
+    }
+
+    private fun generateUrlSafeAdminPassword(): String {
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+    }
+
+    internal fun adminRequestBuilder(url: String): Request.Builder {
+        val rb = Request.Builder().url(url)
+        val pw = adminPassword.trim()
+        if (pw.isNotEmpty()) {
+            val creds = Base64.encodeToString("easycolab:$pw".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            rb.header("Authorization", "Basic $creds")
+        }
+        return rb
+    }
+
+    var hfToken by mutableStateOf(bridge.decryptSecretString(prefs.getString("hfToken", "") ?: ""))
         private set
 
     fun updateHfToken(token: String) {
         hfToken = token
-        prefs.edit().putString("hfToken", token).apply()
+        prefs.edit().putString("hfToken", bridge.encryptSecretString(token)).apply()
     }
 
     var autoSaveToGallery by mutableStateOf(prefs.getBoolean("autoSaveToGallery", true))
@@ -294,9 +356,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     var apiAccessKey by mutableStateOf(
-        prefs.getString("apiAccessKey", null)?.takeIf { it.isNotBlank() } ?: run {
+        prefs.getString("apiAccessKey", null)?.let { bridge.decryptSecretString(it) }?.takeIf { it.isNotBlank() } ?: run {
             val gen = "sk-colab-" + UUID.randomUUID().toString().replace("-", "").take(20).lowercase(Locale.US)
-            prefs.edit().putString("apiAccessKey", gen).apply()
+            prefs.edit().putString("apiAccessKey", bridge.encryptSecretString(gen)).apply()
             gen
         }
     )
@@ -304,7 +366,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateApiAccessKey(newKey: String) {
         apiAccessKey = newKey
-        prefs.edit().putString("apiAccessKey", newKey).apply()
+        prefs.edit().putString("apiAccessKey", bridge.encryptSecretString(newKey)).apply()
+        remoteApiKeySynced = false
+        if (isConnected && newKey.trim().isNotEmpty()) {
+            viewModelScope.launch { syncApiKeyToColab() }
+        }
     }
 
     var apiRequestCount by mutableIntStateOf(0)
@@ -516,7 +582,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         startBackgroundTelemetryLoop()
         if (showOAuthCodeDialog && oauthCodeText.isEmpty()) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            val primaryClip = cm?.primaryClip
+            val clip = if (primaryClip != null && primaryClip.itemCount > 0) {
+                primaryClip.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            } else {
+                ""
+            }
             if (clip.startsWith("4/") && clip.length > 20 && !clip.contains(" ")) {
                 oauthCodeText = clip
             }
@@ -756,6 +827,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 statusMessage = L("读取内置 app.py 失败: ${e.message}", "Missing bundled app.py in APK assets: ${e.message}")
                 return@launch
             }
+            val runtimeAuthPyBytes = try {
+                withContext(Dispatchers.IO) {
+                    appContext.assets.open("runtime_auth.py").use { it.readBytes() }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            val deployPassword = if (runtimeAuthPyBytes != null) generateUrlSafeAdminPassword() else ""
 
             isWakingColab = true
             statusMessage = L(
@@ -765,7 +844,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             appendConsoleLine(L("=== 启动原生免网页唤醒 ($wakeGPUChoice) ===", "=== Starting Native Headless Wake ($wakeGPUChoice) ==="))
 
             try {
-                val tunnelUrl = bridge.wakeAndDeploy(wakeGPUChoice, appPyBytes) { logLine ->
+                val tunnelUrl = bridge.wakeAndDeploy(
+                    gpuType = wakeGPUChoice,
+                    appPyBytes = appPyBytes,
+                    runtimeAuthPyBytes = runtimeAuthPyBytes,
+                    adminPassword = deployPassword
+                ) { logLine ->
                     viewModelScope.launch {
                         val localized = localizeServerText(stripEmoji(logLine))
                         appendConsoleLine(localized)
@@ -774,6 +858,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 isWakingColab = false
                 updateColabServerURL(tunnelUrl)
+                if (deployPassword.isNotEmpty()) {
+                    updateAdminPassword(deployPassword)
+                }
                 showToast(L("云端 $wakeGPUChoice 已唤醒并自动连接！", "Cloud $wakeGPUChoice Ready & Connected!"))
                 checkColabStatus(silent = false)
                 refreshOfficialColabAccountUsage()
@@ -794,8 +881,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (base.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val req = Request.Builder()
-                            .url("$base/minimax_api/disconnect")
+                        val req = adminRequestBuilder("$base/minimax_api/disconnect")
                             .post("{}".toRequestBody("application/json".toMediaType()))
                             .build()
                         apiClient.newCall(req).execute().close()
@@ -803,18 +889,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
+            var confirmedStopped = true
             if (cliLoggedIn) {
                 val res = bridge.stopAll()
                 res.paidBalance?.let { officialCUBalance = it }
-                officialBurnRate = res.burnRateHourly ?: 0.0
+                res.burnRateHourly?.let { officialBurnRate = it }
                 activeVMCount = res.activeAssignments
-                statusMessage = res.message ?: L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
-                showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
+                confirmedStopped = res.ok && res.activeAssignments == 0
+                if (confirmedStopped) {
+                    officialBurnRate = res.burnRateHourly ?: 0.0
+                    statusMessage = res.message ?: L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
+                    showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
+                } else {
+                    statusMessage = res.message ?: L("未能确认云端实例已释放，请重试或前往 Colab 确认停机。", "Could not verify cloud VM termination; please retry or check Colab.")
+                    showToast(L("停机未确认，请重试", "Shutdown unconfirmed, retry"))
+                }
             } else {
                 statusMessage = L("已向服务端发送释放关机指令。", "Sent shutdown command to cloud runtime.")
             }
-            pendingJobId = null
-            resetStaleRemoteRuntimeState("")
+            if (confirmedStopped) {
+                pendingJobId = null
+                resetStaleRemoteRuntimeState("")
+            }
         }
     }
 
@@ -928,8 +1024,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val client = if (timeoutSec == 30L) apiClient else apiClient.newBuilder()
                 .readTimeout(timeoutSec, TimeUnit.SECONDS)
                 .build()
-            val req = Request.Builder()
-                .url(url)
+            val req = adminRequestBuilder(url)
                 .post(bodyObj.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -1120,8 +1215,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     apiClient
                 }
-                val req = Request.Builder()
-                    .url("$base/minimax_api/status?model_id=$selectedModelId")
+                val req = adminRequestBuilder("$base/minimax_api/status?model_id=$selectedModelId")
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->
@@ -1147,6 +1241,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     L("已连接 $gpuName · 可下载并加载模型至显存。", "Connected to $gpuName · Ready to download & load models.")
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             consecutiveStatusFailures += 1
             val limit = if (isHeavyTaskActive) 10 else 6
@@ -1219,7 +1315,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     delay(1500)
                     if (!isConnected) break
                     val sJson = withContext(Dispatchers.IO) {
-                        val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
+                        val req = adminRequestBuilder("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->
                             if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null
                         }
@@ -1272,7 +1368,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     delay(1500)
                     if (!isConnected) break
                     val sJson = withContext(Dispatchers.IO) {
-                        val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
+                        val req = adminRequestBuilder("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->
                             if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null
                         }
@@ -1411,6 +1507,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startGeneration() {
+        if (isGenerating) return
         val promptTrimmed = visualPrompt.trim()
         if (promptTrimmed.isEmpty()) {
             statusMessage = L("请先输入提示词或对话内容！", "Please enter a prompt first!")
@@ -1421,13 +1518,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        val myToken = UUID.randomUUID().toString()
+        activeGenerationToken = myToken
+        isGenerating = true
+
         viewModelScope.launch {
-            checkColabStatus(silent = true)
+            try {
+                checkColabStatus(silent = true)
+            } catch (ce: CancellationException) {
+                if (activeGenerationToken == myToken) isGenerating = false
+                throw ce
+            }
+            if (activeGenerationToken != myToken) return@launch
             if (!isConnected) {
+                isGenerating = false
                 statusMessage = L("尚未连接云端 Colab，请先前往「云算力」页唤醒或连接。", "Not connected to Colab. Wake or connect in Cloud tab first.")
                 return@launch
             }
             if (!isSelectedModelLoadedInVRAM) {
+                isGenerating = false
                 statusMessage = if (allDownloaded) {
                     L("请先点击上方「加载到显存」装载模型。", "Tap 'Load to VRAM' above first.")
                 } else {
@@ -1437,9 +1546,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val base = normalizedBaseURL
-            val myToken = UUID.randomUUID().toString()
-            activeGenerationToken = myToken
-            isGenerating = true
             progressValue = 0f
             currentJobElapsed = 0.0
             startLiveGenerationTimer()
@@ -1494,14 +1600,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (chatPayload.length() > 0) obj.put("chat_messages", chatPayload)
                     if (taskModeId in listOf("fl2va", "i2v", "i2i_edit", "vlm")) {
                         firstFrameBitmap?.let { obj.put("first_frame_base64", bitmapToBase64Jpeg(it)) }
-                        lastFrameBitmap?.let { obj.put("last_frame_base64", bitmapToBase64Jpeg(it)) }
+                        if (taskModeId != "vlm") {
+                            lastFrameBitmap?.let { obj.put("last_frame_base64", bitmapToBase64Jpeg(it)) }
+                        }
                     }
                     obj
                 }
 
                 val jobJson = withContext(Dispatchers.IO) {
-                    val req = Request.Builder()
-                        .url("$base/minimax_api/generate")
+                    val req = adminRequestBuilder("$base/minimax_api/generate")
                         .post(payload.toString().toRequestBody("application/json".toMediaType()))
                         .build()
                     apiClient.newCall(req).execute().use { resp ->
@@ -1526,11 +1633,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
                 pendingJobId = jobId
                 pollColabJob(base, jobId, assistantIdx, myToken)
+            } catch (ce: CancellationException) {
+                if (activeGenerationToken == myToken) {
+                    stopLiveGenerationTimer()
+                    isGenerating = false
+                }
+                throw ce
             } catch (e: Exception) {
                 if (activeGenerationToken != myToken) return@launch
                 stopLiveGenerationTimer()
                 isGenerating = false
-                statusMessage = L("提交生成任务失败: ${e.message}", "Failed to submit job: ${e.message}")
+                val errText = L("提交生成任务失败: ${e.message}", "Failed to submit job: ${e.message}")
+                statusMessage = errText
+                if (assistantIdx != null && assistantIdx < chatHistory.size && chatHistory[assistantIdx].content.isEmpty()) {
+                    chatHistory[assistantIdx] = chatHistory[assistantIdx].copy(content = errText)
+                }
             }
         }
     }
@@ -1546,7 +1663,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!isGenerating || activeGenerationToken != token) break
             try {
                 val (code, bodyStr) = withContext(Dispatchers.IO) {
-                    val req = Request.Builder().url(pollUrl).get().build()
+                    val req = adminRequestBuilder(pollUrl).get().build()
                     apiClient.newCall(req).execute().use { resp ->
                         resp.code to resp.body?.string().orEmpty()
                     }
@@ -1641,6 +1758,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     progressValue = 0f
                     break
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 consecutiveErrors += 1
                 if (consecutiveErrors >= 20) {

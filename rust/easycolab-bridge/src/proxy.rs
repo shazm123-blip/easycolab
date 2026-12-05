@@ -13,24 +13,51 @@ const MAX_HEADER_BYTES: usize = 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+fn is_allowed_local_origin(val: &str, local_port: Option<u16>) -> bool {
+    let Ok(parsed) = Url::parse(val.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_ok = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    );
+    if !host_ok {
+        return false;
+    }
+    if let Some(expected_port) = local_port {
+        if parsed.port_or_known_default() != Some(expected_port) {
+            return false;
+        }
+    }
+    (parsed.path().is_empty() || parsed.path() == "/")
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
 /// Rewrite incoming HTTP/1.x request headers for the authenticated upstream.
 ///
-/// Mirrors `comfy_local_proxy._rewrite_request_head` behavior byte-for-byte
-/// using Latin-1 header decoding/encoding.
+/// Enforces local-origin CSRF/CSWSH checks before injecting Basic Auth.
 pub fn rewrite_request_head(
     raw_head: &[u8],
     target_scheme: &str,
     target_netloc: &str,
     basic_token: &str,
-) -> (Vec<u8>, bool) {
+    local_port: Option<u16>,
+) -> Result<(Vec<u8>, bool)> {
     if raw_head.is_empty() {
-        return (raw_head.to_vec(), false);
+        return Ok((raw_head.to_vec(), false));
     }
 
     let text: String = raw_head.iter().map(|&b| b as char).collect();
     let mut lines = text.split("\r\n");
     let Some(request_line) = lines.next() else {
-        return (raw_head.to_vec(), false);
+        return Ok((raw_head.to_vec(), false));
     };
 
     let target_origin = format!("{target_scheme}://{target_netloc}");
@@ -47,6 +74,12 @@ pub fn rewrite_request_head(
         let val = raw_value.trim();
         let low = name.to_ascii_lowercase();
 
+        if low == "sec-fetch-site" {
+            if val.eq_ignore_ascii_case("cross-site") {
+                return Err(anyhow!("Cross-site request blocked"));
+            }
+            continue;
+        }
         if low == "upgrade" && val.eq_ignore_ascii_case("websocket") {
             is_websocket = true;
         }
@@ -61,6 +94,9 @@ pub fn rewrite_request_head(
             continue;
         }
         if low == "origin" {
+            if !is_allowed_local_origin(val, local_port) {
+                return Err(anyhow!("Foreign origin blocked: {val}"));
+            }
             has_origin = true;
             kept_headers.push(format!("Origin: {target_origin}"));
             continue;
@@ -96,7 +132,47 @@ pub fn rewrite_request_head(
     out_parts.push(String::new());
     let joined = out_parts.join("\r\n");
     let bytes: Vec<u8> = joined.chars().map(|c| c as u8).collect();
-    (bytes, is_websocket)
+    Ok((bytes, is_websocket))
+}
+
+fn rewrite_response_head_close(raw_head: &[u8]) -> Vec<u8> {
+    if raw_head.is_empty() {
+        return Vec::new();
+    }
+    let text: String = raw_head.iter().map(|&b| b as char).collect();
+    let mut lines = text.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return raw_head.to_vec();
+    };
+    let mut kept_headers: Vec<String> = Vec::new();
+    for line in lines {
+        let Some((raw_name, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let val = raw_value.trim();
+        let low = name.to_ascii_lowercase();
+        if matches!(low.as_str(), "connection" | "keep-alive" | "proxy-connection") {
+            continue;
+        }
+        kept_headers.push(format!("{name}: {val}"));
+    }
+    kept_headers.push("Connection: close".to_string());
+    let mut out_parts = Vec::with_capacity(kept_headers.len() + 3);
+    out_parts.push(status_line.to_string());
+    out_parts.extend(kept_headers);
+    out_parts.push(String::new());
+    out_parts.push(String::new());
+    out_parts.join("\r\n").chars().map(|c| c as u8).collect()
+}
+
+async fn write_bad_gateway(client: &mut TcpStream) {
+    let _ = client
+        .write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
+        )
+        .await;
+    let _ = client.shutdown().await;
 }
 
 fn rewrite_referer(
@@ -165,8 +241,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (head_only, leftover) = read_http_head(&mut client).await?;
-    let (rewritten_head, _) =
-        rewrite_request_head(&head_only, target_scheme, target_netloc, basic_token);
+    let (rewritten_head, is_ws) =
+        rewrite_request_head(&head_only, target_scheme, target_netloc, basic_token, None)?;
 
     upstream.write_all(&rewritten_head).await?;
     if !leftover.is_empty() {
@@ -174,31 +250,7 @@ where
     }
     upstream.flush().await?;
 
-    let (mut c_read, mut c_write) = tokio::io::split(client);
-    let (mut u_read, mut u_write) = tokio::io::split(upstream);
-
-    let mut t_c2s = tokio::spawn(async move {
-        let res = tokio::io::copy(&mut c_read, &mut u_write).await;
-        let _ = u_write.shutdown().await;
-        res
-    });
-    let mut t_s2c = tokio::spawn(async move {
-        let res = tokio::io::copy(&mut u_read, &mut c_write).await;
-        let _ = c_write.shutdown().await;
-        res
-    });
-
-    tokio::select! {
-        _ = &mut t_s2c => {
-            t_c2s.abort();
-            let _ = t_c2s.await;
-        }
-        _ = &mut t_c2s => {
-            let _ = t_s2c.await;
-        }
-    }
-
-    Ok(())
+    forward_duplex(client, upstream, is_ws).await
 }
 
 async fn handle_client_tcp(
@@ -209,6 +261,7 @@ async fn handle_client_tcp(
     target_netloc: String,
     basic_token: String,
     tls_config: Option<Arc<rustls::ClientConfig>>,
+    local_port: u16,
 ) {
     let _ = client.set_nodelay(true);
 
@@ -217,8 +270,24 @@ async fn handle_client_tcp(
         Err(_) => return,
     };
 
-    let (rewritten_head, _) =
-        rewrite_request_head(&head_only, &target_scheme, &target_netloc, &basic_token);
+    let (rewritten_head, is_ws) = match rewrite_request_head(
+        &head_only,
+        &target_scheme,
+        &target_netloc,
+        &basic_token,
+        Some(local_port),
+    ) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+                )
+                .await;
+            let _ = client.shutdown().await;
+            return;
+        }
+    };
 
     let tcp = match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
@@ -227,14 +296,20 @@ async fn handle_client_tcp(
     .await
     {
         Ok(Ok(stream)) => stream,
-        _ => return,
+        _ => {
+            write_bad_gateway(&mut client).await;
+            return;
+        }
     };
     let _ = tcp.set_nodelay(true);
 
     if let Some(cfg) = tls_config {
         let server_name = match ServerName::try_from(target_host.clone()) {
             Ok(name) => name,
-            Err(_) => return,
+            Err(_) => {
+                write_bad_gateway(&mut client).await;
+                return;
+            }
         };
         let connector = TlsConnector::from(cfg);
         let mut tls_stream = match tokio::time::timeout(
@@ -244,7 +319,10 @@ async fn handle_client_tcp(
         .await
         {
             Ok(Ok(s)) => s,
-            _ => return,
+            _ => {
+                write_bad_gateway(&mut client).await;
+                return;
+            }
         };
         if tls_stream.write_all(&rewritten_head).await.is_err() {
             return;
@@ -255,7 +333,7 @@ async fn handle_client_tcp(
         if tls_stream.flush().await.is_err() {
             return;
         }
-        let _ = forward_duplex(client, tls_stream).await;
+        let _ = forward_duplex(client, tls_stream, is_ws).await;
     } else {
         let mut plain = tcp;
         if plain.write_all(&rewritten_head).await.is_err() {
@@ -267,11 +345,11 @@ async fn handle_client_tcp(
         if plain.flush().await.is_err() {
             return;
         }
-        let _ = forward_duplex(client, plain).await;
+        let _ = forward_duplex(client, plain, is_ws).await;
     }
 }
 
-async fn forward_duplex<C, S>(client: C, upstream: S) -> Result<()>
+async fn forward_duplex<C, S>(client: C, upstream: S, is_websocket: bool) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -281,11 +359,30 @@ where
 
     let mut t_c2s = tokio::spawn(async move {
         let res = tokio::io::copy(&mut c_read, &mut u_write).await;
-        let _ = u_write.shutdown().await;
+        if is_websocket {
+            let _ = u_write.shutdown().await;
+        }
         res
     });
     let mut t_s2c = tokio::spawn(async move {
-        let res = tokio::io::copy(&mut u_read, &mut c_write).await;
+        let res = if !is_websocket {
+            match read_http_head(&mut u_read).await {
+                Ok((resp_head, resp_leftover)) => {
+                    let rewritten = rewrite_response_head_close(&resp_head);
+                    if let Err(e) = c_write.write_all(&rewritten).await {
+                        Err(e)
+                    } else if !resp_leftover.is_empty() && c_write.write_all(&resp_leftover).await.is_err() {
+                        Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client write failed"))
+                    } else {
+                        let _ = c_write.flush().await;
+                        tokio::io::copy(&mut u_read, &mut c_write).await
+                    }
+                }
+                Err(_) => Ok(0),
+            }
+        } else {
+            tokio::io::copy(&mut u_read, &mut c_write).await
+        };
         let _ = c_write.shutdown().await;
         res
     });
@@ -296,7 +393,12 @@ where
             let _ = t_c2s.await;
         }
         _ = &mut t_c2s => {
-            let _ = t_s2c.await;
+            if is_websocket {
+                t_s2c.abort();
+                let _ = t_s2c.await;
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(30), &mut t_s2c).await;
+            }
         }
     }
     Ok(())
@@ -375,6 +477,7 @@ pub async fn run_proxy(target_url: &str, password: &str, listen_port: u16) -> Re
                             netloc_c,
                             token_c,
                             tls_c,
+                            bound_port,
                         ));
                     }
                     Err(_) => continue,
@@ -440,11 +543,12 @@ mod tests {
 Host: 127.0.0.1:54321\r\n\
 Origin: http://127.0.0.1:54321\r\n\
 Referer: http://127.0.0.1:54321/?view=1\r\n\
-Sec-Fetch-Site: cross-site\r\n\
+Sec-Fetch-Site: same-origin\r\n\
 Connection: keep-alive\r\n";
 
         let (out_http, is_ws) =
-            rewrite_request_head(raw_http, "https", "demo.trycloudflare.com", &token);
+            rewrite_request_head(raw_http, "https", "demo.trycloudflare.com", &token, Some(54321))
+                .unwrap();
         assert!(!is_ws);
         let text: String = out_http.iter().map(|&b| b as char).collect();
         assert!(text.contains("Host: demo.trycloudflare.com\r\n"));
@@ -456,14 +560,50 @@ Connection: keep-alive\r\n";
 
         let raw_ws = b"GET /ws?clientId=abc HTTP/1.1\r\n\
 Host: 127.0.0.1:54321\r\n\
+Origin: http://127.0.0.1:54321\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n";
         let (out_ws, is_ws2) =
-            rewrite_request_head(raw_ws, "https", "demo.trycloudflare.com", &token);
+            rewrite_request_head(raw_ws, "https", "demo.trycloudflare.com", &token, Some(54321))
+                .unwrap();
         assert!(is_ws2);
         let ws_text: String = out_ws.iter().map(|&b| b as char).collect();
         assert!(ws_text.contains("Connection: Upgrade\r\n"));
         assert!(ws_text.contains("Origin: https://demo.trycloudflare.com\r\n"));
+    }
+
+    #[test]
+    fn test_rejects_cross_site_and_foreign_origin() {
+        let token = STANDARD.encode(b"easycolab:secret-pw");
+        let cross_site = b"POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nSec-Fetch-Site: cross-site\r\n";
+        assert!(rewrite_request_head(
+            cross_site,
+            "https",
+            "demo.trycloudflare.com",
+            &token,
+            Some(54321)
+        )
+        .is_err());
+
+        let foreign_origin = b"POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nOrigin: https://evil.example\r\n";
+        assert!(rewrite_request_head(
+            foreign_origin,
+            "https",
+            "demo.trycloudflare.com",
+            &token,
+            Some(54321)
+        )
+        .is_err());
+
+        let wrong_port = b"POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nOrigin: http://127.0.0.1:9999\r\n";
+        assert!(rewrite_request_head(
+            wrong_port,
+            "https",
+            "demo.trycloudflare.com",
+            &token,
+            Some(54321)
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -502,17 +642,18 @@ Connection: Upgrade\r\n";
         assert!(upstream_txt.ends_with("{\"prompt\":1}"));
 
         upstream_peer
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPOST_OK")
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 7\r\n\r\nPOST_OK")
             .await
             .unwrap();
         upstream_peer.shutdown().await.unwrap();
 
         let mut resp = Vec::new();
         client_peer.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&resp),
-            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPOST_OK"
-        );
+        let resp_txt = String::from_utf8_lossy(&resp);
+        assert!(resp_txt.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_txt.contains("Connection: close\r\n"));
+        assert!(!resp_txt.to_ascii_lowercase().contains("connection: keep-alive"));
+        assert!(resp_txt.ends_with("\r\n\r\nPOST_OK"));
         proxy_task.await.unwrap().unwrap();
     }
 }

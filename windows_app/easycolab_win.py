@@ -78,11 +78,16 @@ def _setup_import_paths() -> None:
 _ensure_gui_stdio()
 _setup_import_paths()
 
-# Fast-path headless bridge mode (skips Qt initialization completely)
+# Fast-path headless bridge / proxy CLI modes (skip Qt initialization completely)
 if len(sys.argv) >= 2 and sys.argv[1] == "--bridge-cli":
     import colab_bridge
 
     colab_bridge.run_cli(sys.argv[2:])
+elif len(sys.argv) >= 2 and sys.argv[1] == "--comfy-proxy":
+    import comfy_local_proxy
+
+    sys.argv = ["comfy_local_proxy.py", *sys.argv[2:]]
+    raise SystemExit(comfy_local_proxy.main())
 
 
 def _apply_windows_app_id() -> None:
@@ -102,6 +107,7 @@ def _sync_windows_titlebar_dark_mode(hwnd: int, dark: bool) -> None:
         return
     try:
         import ctypes
+        import ctypes.wintypes
 
         DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         val = ctypes.c_int(1 if dark else 0)

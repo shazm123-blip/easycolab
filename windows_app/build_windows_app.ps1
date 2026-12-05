@@ -1,4 +1,4 @@
-# EasyColab Windows 一键本地编译打包脚本 (PowerShell)
+﻿# EasyColab Windows 一键本地编译打包脚本 (PowerShell)
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -20,20 +20,25 @@ $VenvPyi = Join-Path $VenvDir "Scripts\pyinstaller.exe"
 if (-not (Test-Path $VenvPy)) {
     Write-Host "[1/4] 正在创建隔离编译环境 .venv_win ..." -ForegroundColor Yellow
     python -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "创建 .venv_win 失败 (exit $LASTEXITCODE)" }
 }
 
 Write-Host "[2/4] 正在安装 PySide6 与 Colab 桥接依赖 ..." -ForegroundColor Yellow
 & $VenvPy -m pip install --upgrade pip -q
+if ($LASTEXITCODE -ne 0) { throw "升级 pip 失败 (exit $LASTEXITCODE)" }
 & $VenvPy -m pip install -r (Join-Path $ProjectRoot "windows_app\requirements-windows.txt")
+if ($LASTEXITCODE -ne 0) { throw "安装依赖失败 (exit $LASTEXITCODE)" }
 
 Write-Host "[3/4] 正在生成高清多尺寸图标 AppIcon.ico ..." -ForegroundColor Yellow
 & $VenvPy (Join-Path $ProjectRoot "windows_app\generate_icon.py")
+if ($LASTEXITCODE -ne 0) { throw "生成图标失败 (exit $LASTEXITCODE)" }
 
 Write-Host "[4/4] 正在编译独立可执行程序 EasyColab.exe ..." -ForegroundColor Yellow
 & $VenvPyi --noconfirm --clean `
     --distpath (Join-Path $ProjectRoot "dist") `
     --workpath (Join-Path $ProjectRoot "build\pyinstaller") `
     (Join-Path $ProjectRoot "windows_app\EasyColab.spec")
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 编译失败 (exit $LASTEXITCODE)" }
 
 $ZipPath = Join-Path $ProjectRoot "EasyColab-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

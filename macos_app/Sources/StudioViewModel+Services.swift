@@ -94,7 +94,7 @@ extension StudioViewModel {
                 mkProc.environment = childEnv
                 mkProc.arguments = ["-m", "venv", venvDir.path]
                 let mkErrPipe = Pipe()
-                mkProc.standardOutput = Pipe()
+                mkProc.standardOutput = FileHandle.nullDevice
                 mkProc.standardError = mkErrPipe
                 do {
                     try mkProc.run()
@@ -440,6 +440,7 @@ extension StudioViewModel {
     }
 
     func wakeColabHeadless() async {
+        guard !isWakingColab else { return }
         guard cliLoggedIn else {
             statusMessage = L("请先绑定 Google 账号后再使用免网页一键唤醒。", "Please bind your Google account before using headless 1-click wake.")
             return
@@ -481,16 +482,25 @@ extension StudioViewModel {
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let wakeDispatchGroup = DispatchGroup()
                 pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                     let data = handle.availableData
-                    guard !data.isEmpty else { return }
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        return
+                    }
                     let lines = lineBuffer.appendAndExtractLines(data)
                     guard !lines.isEmpty else { return }
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        for line in lines {
-                            self.handleWakeOutputLine(line, gpu: gpu, password: password)
+                    wakeDispatchGroup.enter()
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            if let self {
+                                for line in lines {
+                                    self.handleWakeOutputLine(line, gpu: gpu, password: password)
+                                }
+                            }
                         }
+                        wakeDispatchGroup.leave()
                     }
                 }
 
@@ -498,12 +508,17 @@ extension StudioViewModel {
                     try proc.run()
                     proc.waitUntilExit()
                 } catch {
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.statusMessage = L(
-                            "启动唤醒进程失败: \(error.localizedDescription)",
-                            "Failed to launch wake process: \(error.localizedDescription)"
-                        )
+                    wakeDispatchGroup.enter()
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            if let self {
+                                self.statusMessage = L(
+                                    "启动唤醒进程失败: \(error.localizedDescription)",
+                                    "Failed to launch wake process: \(error.localizedDescription)"
+                                )
+                            }
+                        }
+                        wakeDispatchGroup.leave()
                     }
                 }
                 pipe.fileHandleForReading.readabilityHandler = nil
@@ -513,10 +528,12 @@ extension StudioViewModel {
                     finalLines.append(rem)
                 }
                 let capturedFinal = finalLines
-                Task { @MainActor [weak self] in
-                    if let self {
-                        for line in capturedFinal {
-                            self.handleWakeOutputLine(line, gpu: gpu, password: password)
+                wakeDispatchGroup.notify(queue: .main) { [weak self] in
+                    MainActor.assumeIsolated {
+                        if let self {
+                            for line in capturedFinal {
+                                self.handleWakeOutputLine(line, gpu: gpu, password: password)
+                            }
                         }
                     }
                     continuation.resume()
@@ -526,8 +543,8 @@ extension StudioViewModel {
 
         if self.activeWakeProcess === proc {
             self.activeWakeProcess = nil
+            isWakingColab = false
         }
-        isWakingColab = false
         await refreshOfficialColabAccountUsage()
         if wakeObtainedURLThisRun && !colabServerURL.isEmpty {
             await checkColabStatus()
@@ -601,7 +618,10 @@ extension StudioViewModel {
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             let completeLines = lineBuffer.appendAndExtractPayloads(chunk)
 
             if !completeLines.isEmpty {
@@ -721,44 +741,46 @@ extension StudioViewModel {
 
     func startBackgroundTelemetryLoop() {
         heartbeatTask?.cancel()
-        heartbeatTask = Task {
-            if !normalizedBaseURL.isEmpty {
-                await checkColabStatus(silent: true)
+        heartbeatTask = Task { [weak self] in
+            if let initialSelf = self, !initialSelf.normalizedBaseURL.isEmpty {
+                await initialSelf.checkColabStatus(silent: true)
             }
             var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard let self else { break }
+                if Task.isCancelled { break }
                 tick += 1
-                if isConnected {
+                if self.isConnected {
                     // 生成/加载/下载任务进行中由专属任务轮询附带状态刷新，后台遥测降频至每 15s 同步一次，避免争抢 Gradio 隧道
-                    let hasDedicatedTaskPoller = isGenerating || isLoadingModel || isDownloadingWeights
+                    let hasDedicatedTaskPoller = self.isGenerating || self.isLoadingModel || self.isDownloadingWeights
                     if !hasDedicatedTaskPoller || tick % 6 == 0 {
-                        await checkColabStatus(silent: true)
+                        await self.checkColabStatus(silent: true)
                     }
-                    if cliLoggedIn && !isWakingColab {
-                        let idleExpired = (idleTimeoutMinutes > 0 && idleRemainingSeconds == 0) || isAutoReleasingIdleRuntime
+                    if self.cliLoggedIn && !self.isWakingColab {
+                        let idleExpired = (self.idleTimeoutMinutes > 0 && self.idleRemainingSeconds == 0) || self.isAutoReleasingIdleRuntime
                         if idleExpired {
-                            stopKeepaliveDaemon()
+                            self.stopKeepaliveDaemon()
                         } else {
-                            await ensureKeepaliveDaemonRunning()
+                            await self.ensureKeepaliveDaemonRunning()
                         }
                     }
                 } else {
-                    if keepaliveDaemonProcess != nil {
-                        stopKeepaliveDaemon()
+                    if self.keepaliveDaemonProcess != nil {
+                        self.stopKeepaliveDaemon()
                     }
-                    if !normalizedBaseURL.isEmpty && tick % 4 == 0 {
-                        await checkColabStatus(silent: true)
+                    if !self.normalizedBaseURL.isEmpty && tick % 4 == 0 {
+                        await self.checkColabStatus(silent: true)
                     }
                 }
 
                 // 未连接云端实例时每 ~40s 低频刷新一次官方 CU 余额与活跃分配数；已连接时由常驻 keepalive_daemon 实时回传
-                if tick % 16 == 0 && cliLoggedIn && !isWakingColab && !isConnected {
-                    await refreshOfficialColabAccountUsage()
-                } else if tick % 24 == 0 && cliLoggedIn && !isWakingColab && isConnected && !isAutoReleasingIdleRuntime && keepaliveDaemonProcess?.isRunning != true {
-                    let idleExpired = idleTimeoutMinutes > 0 && idleRemainingSeconds == 0
+                if tick % 16 == 0 && self.cliLoggedIn && !self.isWakingColab && !self.isConnected {
+                    await self.refreshOfficialColabAccountUsage()
+                } else if tick % 24 == 0 && self.cliLoggedIn && !self.isWakingColab && self.isConnected && !self.isAutoReleasingIdleRuntime && self.keepaliveDaemonProcess?.isRunning != true {
+                    let idleExpired = self.idleTimeoutMinutes > 0 && self.idleRemainingSeconds == 0
                     if !idleExpired {
-                        await keepaliveColabRuntime()
+                        await self.keepaliveColabRuntime()
                     }
                 }
             }
@@ -778,7 +800,8 @@ extension StudioViewModel {
             }
         }
 
-        let validExts: Set<String> = ["mp4", "png", "jpg", "jpeg", "webp"]
+        let validExts: Set<String> = ["mp4", "webm", "mov", "gif", "png", "jpg", "jpeg", "webp"]
+        let videoExts: Set<String> = ["mp4", "webm", "mov"]
         var seenNames = Set<String>()
         let filtered = allURLs.filter { url in
             guard validExts.contains(url.pathExtension.lowercased()) else { return false }
@@ -792,7 +815,7 @@ extension StudioViewModel {
             return LocalMediaItem(
                 url: url,
                 filename: fname,
-                isImage: ext != "mp4",
+                isImage: !videoExts.contains(ext),
                 createdAt: date,
                 elapsedSeconds: mediaElapsedMap[fname]
             )
@@ -994,8 +1017,11 @@ extension StudioViewModel {
             return
         }
 
+        guard !isLaunchingComfyProxy else { return }
+        isLaunchingComfyProxy = true
         stopComfyLocalProxy()
         Task { @MainActor in
+            defer { self.isLaunchingComfyProxy = false }
             let execBin: String
             let execArgs: [String]
             if let rustBin {
@@ -1017,40 +1043,61 @@ extension StudioViewModel {
                     proc.arguments = execArgs
                     let inPipe = Pipe()
                     let outPipe = Pipe()
-                    let errPipe = Pipe()
                     proc.standardInput = inPipe
                     proc.standardOutput = outPipe
-                    proc.standardError = errPipe
+                    proc.standardError = FileHandle.nullDevice
 
-                    do {
-                        try proc.run()
-                        if let pwData = (password + "\n").data(using: .utf8) {
-                            inPipe.fileHandleForWriting.write(pwData)
-                            try? inPipe.fileHandleForWriting.close()
+                    let stateQueue = DispatchQueue(label: "app.easycolab.comfyProxyLaunch")
+                    var buf = Data()
+                    var resumed = false
+
+                    func finish(_ result: (Process, Int)?) {
+                        stateQueue.async {
+                            guard !resumed else { return }
+                            resumed = true
+                            if result == nil {
+                                outPipe.fileHandleForReading.readabilityHandler = nil
+                                if proc.isRunning { proc.terminate() }
+                            }
+                            continuation.resume(returning: result)
                         }
-                        var buf = Data()
-                        let deadline = Date().addingTimeInterval(5.0)
-                        var boundPort = 0
-                        while Date() < deadline {
-                            let chunk = outPipe.fileHandleForReading.availableData
-                            if chunk.isEmpty { break }
+                    }
+
+                    // Keep draining stdout for the lifetime of proc so the child never hits SIGPIPE
+                    // or a 64KB pipe deadlock, and clear the handler on EOF to avoid CPU spin.
+                    outPipe.fileHandleForReading.readabilityHandler = { handle in
+                        let chunk = handle.availableData
+                        if chunk.isEmpty {
+                            handle.readabilityHandler = nil
+                            finish(nil)
+                            return
+                        }
+                        stateQueue.async {
+                            guard !resumed else { return }
                             buf.append(chunk)
                             if let txt = String(data: buf, encoding: .utf8),
                                let line = txt.split(separator: "\n").first(where: { $0.hasPrefix("PROXY_READY:") }),
                                let p = Int(line.dropFirst("PROXY_READY:".count).trimmingCharacters(in: .whitespacesAndNewlines)),
-                               p > 0 {
-                                boundPort = p
-                                break
+                               p > 0, proc.isRunning {
+                                resumed = true
+                                buf.removeAll(keepingCapacity: false)
+                                continuation.resume(returning: (proc, p))
                             }
                         }
-                        if boundPort > 0 && proc.isRunning {
-                            continuation.resume(returning: (proc, boundPort))
-                        } else {
-                            if proc.isRunning { proc.terminate() }
-                            continuation.resume(returning: nil)
+                    }
+
+                    let timeoutItem = DispatchWorkItem { finish(nil) }
+                    stateQueue.asyncAfter(deadline: .now() + 5.0, execute: timeoutItem)
+
+                    do {
+                        try proc.run()
+                        if let pwData = (password + "\n").data(using: .utf8) {
+                            try inPipe.fileHandleForWriting.write(contentsOf: pwData)
                         }
+                        try? inPipe.fileHandleForWriting.close()
                     } catch {
-                        continuation.resume(returning: nil)
+                        timeoutItem.cancel()
+                        finish(nil)
                     }
                 }
             }
@@ -1114,8 +1161,13 @@ extension StudioViewModel {
             existingById[dto.id] = OpenModelSpec.fromCustomDTO(dto)
         }
         let orderedIds = validRemote.map { $0.id } + customModels.map { $0.id }.filter { id in !validRemote.contains(where: { $0.id == id }) }
-        customModels = orderedIds.compactMap { existingById[$0] }
-        savePersistedCustomModels()
+        let merged = orderedIds.compactMap { existingById[$0] }
+        let oldSig = customModels.map { "\($0.id)|\($0.repoId)|\($0.includePattern)|\($0.nameZh)|\($0.approxSizeGB)" }
+        let newSig = merged.map { "\($0.id)|\($0.repoId)|\($0.includePattern)|\($0.nameZh)|\($0.approxSizeGB)" }
+        if oldSig != newSig {
+            customModels = merged
+            savePersistedCustomModels()
+        }
     }
 
     func normalizeHFRepoId(_ raw: String) -> String {
@@ -1143,17 +1195,20 @@ extension StudioViewModel {
         defer { isLoadingTrendingHF = false }
 
         let base = normalizedBaseURL
+        let tok = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if isConnected, !base.isEmpty {
             var comps = URLComponents(string: "\(base)/minimax_api/hf_trending")
             comps?.queryItems = [
                 URLQueryItem(name: "category", value: cat),
                 URLQueryItem(name: "limit", value: "12"),
-                URLQueryItem(name: "hf_token", value: hfToken),
                 URLQueryItem(name: "force_refresh", value: forceRefresh ? "true" : "false"),
                 URLQueryItem(name: "search_query", value: sq)
             ]
             if let url = comps?.url, var req = try? adminRequest(url) {
                 req.timeoutInterval = 12
+                if !tok.isEmpty {
+                    req.setValue(tok, forHTTPHeaderField: "X-HF-Token")
+                }
                 if let (data, resp) = try? await adminSession.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    let dec = try? JSONDecoder().decode(HFTrendingAPIResponse.self, from: data),
@@ -1165,7 +1220,9 @@ extension StudioViewModel {
         }
 
         let expandQS = "&expand[]=safetensors&expand[]=gguf&expand[]=likes&expand[]=downloads&expand[]=pipeline_tag&expand[]=tags&expand[]=gated"
-        let encodedSQ = sq.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        var queryValueAllowed = CharacterSet.urlQueryAllowed
+        queryValueAllowed.remove(charactersIn: "&=+#")
+        let encodedSQ = sq.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? ""
         let searchQS = encodedSQ.isEmpty ? "" : "&search=\(encodedSQ)"
 
         let queryPaths: [String]
@@ -1190,7 +1247,6 @@ extension StudioViewModel {
             queryPaths = ["/api/models?sort=trendingScore&direction=-1&limit=22\(searchQS)\(expandQS)"]
         }
 
-        let tok = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         var parsed: [HFTrendingModelItem] = []
         var seen = Set<String>()
 
@@ -1201,7 +1257,7 @@ extension StudioViewModel {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 10
                 req.setValue("EasyColab-macOS/2.0", forHTTPHeaderField: "User-Agent")
-                if !tok.isEmpty {
+                if !tok.isEmpty && host == "https://huggingface.co" {
                     req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
                 }
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1284,11 +1340,13 @@ extension StudioViewModel {
         if isConnected, !base.isEmpty {
             var comps = URLComponents(string: "\(base)/minimax_api/hf_model_detail")
             comps?.queryItems = [
-                URLQueryItem(name: "repo_id", value: cleanId),
-                URLQueryItem(name: "hf_token", value: tok)
+                URLQueryItem(name: "repo_id", value: cleanId)
             ]
             if let url = comps?.url, var req = try? adminRequest(url) {
                 req.timeoutInterval = 14
+                if !tok.isEmpty {
+                    req.setValue(tok, forHTTPHeaderField: "X-HF-Token")
+                }
                 if let (data, resp) = try? await adminSession.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    var dec = try? JSONDecoder().decode(HFModelDetailInfo.self, from: data),
@@ -1307,7 +1365,7 @@ extension StudioViewModel {
             var req = URLRequest(url: url)
             req.timeoutInterval = 12
             req.setValue("EasyColab-macOS/2.0", forHTTPHeaderField: "User-Agent")
-            if !tok.isEmpty {
+            if !tok.isEmpty && host == "https://huggingface.co" {
                 req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
             if let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1421,7 +1479,7 @@ extension StudioViewModel {
             var rReq = URLRequest(url: rURL)
             rReq.timeoutInterval = 6
             rReq.setValue("EasyColab-macOS/2.0", forHTTPHeaderField: "User-Agent")
-            if !tok.isEmpty {
+            if !tok.isEmpty && host == "https://huggingface.co" {
                 rReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
             if let (rData, rResp) = try? await URLSession.shared.data(for: rReq),

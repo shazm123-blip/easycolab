@@ -1094,6 +1094,7 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
 
     def open_onboarding_guide(self, step: int = 0) -> None:
         dlg = ColabGuideDialog(self.vm, initial_step=step, parent=self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.exec()
 
 
@@ -1123,9 +1124,11 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
         self.vm.set_admin_password(text)
 
     def _on_connect_clicked(self) -> None:
-        self.vm.set_colab_server_url(self.url_input.text())
-        if self.admin_input.text() and not self.vm.admin_password:
-            self.vm.set_admin_password(self.admin_input.text())
+        typed_url = self.url_input.text()
+        typed_pw = self.admin_input.text()
+        self.vm.set_colab_server_url(typed_url)
+        if typed_pw and not self.vm.admin_password:
+            self.vm.set_admin_password(typed_pw)
         self.vm.check_colab_status(silent=False)
 
     def _on_idle_combo_changed(self, idx: int) -> None:
@@ -1162,13 +1165,13 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
 
     def _on_comfy_side_primary(self) -> None:
         if self.vm.comfy_running and self.vm.comfy_public_url:
-            webbrowser.open(self.vm.comfy_public_url)
+            self.vm.open_comfy_in_browser(self.vm.comfy_public_url)
         else:
             self.vm.start_comfyui(force_restart=False, auto_open_browser=True)
 
     def _open_comfy_browser(self) -> None:
         if self.vm.comfy_public_url:
-            webbrowser.open(self.vm.comfy_public_url)
+            self.vm.open_comfy_in_browser(self.vm.comfy_public_url)
 
     def _copy_comfy_url(self) -> None:
         if self.vm.comfy_public_url:
@@ -1380,7 +1383,7 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
 
         if not self.url_input.hasFocus():
             self.url_input.setText(self.vm.colab_server_url)
-        if self.admin_input.text() != self.vm.admin_password:
+        if not self.admin_input.hasFocus() and self.admin_input.text() != self.vm.admin_password:
             self.admin_input.setText(self.vm.admin_password)
         self.url_input.setEchoMode(
             QLineEdit.EchoMode.Password if self.vm.mask_server_url else QLineEdit.EchoMode.Normal
@@ -1596,11 +1599,15 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
             self.params_stack.setCurrentIndex(0)
             self.vid_steps_slider.setValue(self.vm.inference_steps)
             self.vid_steps_lbl.setText(tr(f"{self.vm.inference_steps} 步", f"{self.vm.inference_steps} steps"))
+            if not self.vid_seed_spin.hasFocus() and self.vid_seed_spin.value() != self.vm.seed:
+                self.vid_seed_spin.setValue(max(0, min(2147483647, int(self.vm.seed))))
         elif spec.modality == ModelModality.IMAGE:
             self.params_card.title_label.setText(tr("规格与采样参数", "Resolution & Sampling"))
             self.params_stack.setCurrentIndex(1)
             self.img_steps_slider.setValue(self.vm.inference_steps)
             self.img_steps_lbl.setText(tr(f"{self.vm.inference_steps} 步", f"{self.vm.inference_steps} steps"))
+            if not self.img_seed_spin.hasFocus() and self.img_seed_spin.value() != self.vm.seed:
+                self.img_seed_spin.setValue(max(0, min(2147483647, int(self.vm.seed))))
             self.denoise_box.setVisible(spec.id == "z_image_turbo" and self.vm.task_mode_id == "i2i_edit")
         elif spec.modality == ModelModality.LLM_VLM:
             self.params_card.title_label.setText(tr("推理与对话参数", "Reasoning & Sampling"))
@@ -1777,13 +1784,17 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
                     b.setStyleSheet("")
 
     def _rebuild_preset_menu(self) -> None:
-        self.preset_menu.clear()
         mod = self.vm.active_model_spec.modality
+        sig = (mod, is_en())
+        if getattr(self, "_preset_menu_sig", None) == sig and self.preset_menu.actions():
+            return
+        self._preset_menu_sig = sig
+        self.preset_menu.clear()
         matching = [t for t in PRESET_TEMPLATES if t.modality == mod]
         if not matching:
             matching = PRESET_TEMPLATES
         for tpl in matching:
-            act = QAction(tpl.title, self)
+            act = QAction(tpl.title, self.preset_menu)
             act.triggered.connect(lambda _c=False, tp=tpl: self._apply_preset_template(tp))
             self.preset_menu.addAction(act)
 
@@ -2060,6 +2071,28 @@ class EasyColabMainWindow(WorkspaceMixin, QMainWindow):
         p = path_obj if isinstance(path_obj, Path) else None
         el = float(elapsed_obj) if isinstance(elapsed_obj, (int, float)) else None
         self.media_preview.load_media(p, elapsed_seconds=el, auto_play=auto_play)
+
+    def closeEvent(self, event) -> None:
+        try:
+            self.vm.stop_active_wake_process()
+        except Exception:
+            pass
+        try:
+            self.vm.stop_comfy_local_proxy()
+        except Exception:
+            pass
+        for tmr_name in ("_bg_timer", "_elapsed_timer"):
+            tmr = getattr(self.vm, tmr_name, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+        try:
+            self.media_preview.stop_video()
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     @staticmethod
     def _clear_layout(layout) -> None:

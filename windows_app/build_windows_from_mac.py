@@ -212,10 +212,9 @@ def setup_python_embed_runtime() -> None:
 
 def install_win_amd64_wheels() -> None:
     step("3/6 Installing cp312-win_amd64 binary wheels into _internal/site-packages...")
-    SITE_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
-    whl_cache = CACHE_DIR / "wheels_cp312_win_amd64"
-    whl_cache.mkdir(parents=True, exist_ok=True)
+    import hashlib
 
+    SITE_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
     reqs = [
         "PySide6-Essentials>=6.6.0",
         "PySide6-Addons>=6.6.0",
@@ -226,7 +225,14 @@ def install_win_amd64_wheels() -> None:
         "requests-oauthlib>=1.3.1",
         "websocket-client>=1.7.0",
     ]
-    if len(list(whl_cache.glob("*.whl"))) < 50:
+    req_sig = hashlib.sha256("\n".join(reqs).encode("utf-8")).hexdigest()[:12]
+    whl_cache = CACHE_DIR / f"wheels_cp312_win_amd64_{req_sig}"
+    whl_cache.mkdir(parents=True, exist_ok=True)
+    complete_marker = whl_cache / ".complete"
+
+    if not complete_marker.is_file() or not list(whl_cache.glob("*.whl")):
+        for stale in whl_cache.glob("*.whl"):
+            stale.unlink(missing_ok=True)
         subprocess.run(
             [
                 sys.executable,
@@ -248,8 +254,9 @@ def install_win_amd64_wheels() -> None:
             ],
             check=True,
         )
+        complete_marker.write_text(req_sig + "\n", encoding="utf-8")
     else:
-        print(f"    Using cached cp312-win_amd64 wheels in {whl_cache}")
+        print(f"    Using verified cp312-win_amd64 wheels in {whl_cache}")
 
     wheel_files = sorted(whl_cache.glob("*.whl"))
     print(f"    Extracting {len(wheel_files)} verified wheels...")
@@ -303,11 +310,12 @@ def prune_unused_qt_bloat() -> None:
     if plugins_dir.is_dir():
         roots.extend(plugins_dir.rglob("*.dll"))
     # Always keep software OpenGL fallback & Direct3D shader compiler for Windows VMs / RDP
+    needed_dlls: Set[str] = set()
     for extra in ("opengl32sw.dll", "d3dcompiler_47.dll"):
         if extra in dll_lookup:
             roots.append(dll_lookup[extra])
+            needed_dlls.add(extra)
 
-    needed_dlls: Set[str] = set()
     queue: List[Path] = list(roots)
     visited: Set[Path] = set()
 
@@ -349,7 +357,7 @@ def copy_app_sources_and_resources() -> None:
     step("5/6 Copying EasyColab application modules, icons & Colab server resources...")
     # Entry script & core resources in _internal/
     shutil.copy2(WIN_APP_DIR / "easycolab_win.py", INTERNAL_DIR / "easycolab_win.py")
-    for res_name in ("VERSION", "app.py", "runtime_auth.py", "colab_bridge.py", "EasyColab_Server.ipynb"):
+    for res_name in ("VERSION", "app.py", "runtime_auth.py", "comfy_local_proxy.py", "colab_bridge.py", "EasyColab_Server.ipynb"):
         res_src = REPO_ROOT / res_name
         if res_src.is_file():
             shutil.copy2(res_src, INTERNAL_DIR / res_name)

@@ -286,6 +286,17 @@ struct CloudGPUTabView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
+
+            SecureField(
+                L("管理密码（本机唤醒自动生成，跨端连接桌面实例时填入）", "Management password (auto-generated on wake; paste for desktop VMs)"),
+                text: $vm.adminPassword
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.caption.monospaced())
+            .padding(9)
+            .background(Color(UIColor.tertiarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .padding(14)
         .background(Color(UIColor.secondarySystemGroupedBackground))

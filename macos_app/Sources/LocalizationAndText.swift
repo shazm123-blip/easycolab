@@ -341,15 +341,17 @@ func analyzeHFModelSizing(_ obj: [String: Any], repoId: String, isGGUF: Bool, fa
         totalParams = n.int64Value
     }
     if totalParams <= 0 {
-        if let regex = try? NSRegularExpression(pattern: "(?:^|[-_/])(\\d+(?:\\.\\d+)?)\\s*([bBmMtT])(?:[-_/\\b]|$)"),
+        if let regex = try? NSRegularExpression(pattern: "(?:^|[-_/])(\\d+(?:\\.\\d+)?)\\s*([bBmMtT])(?=$|[-_/\\.\\s]|\\b)"),
            let match = regex.firstMatch(in: repoId, range: NSRange(repoId.startIndex..., in: repoId)),
            let r1 = Range(match.range(at: 1), in: repoId),
            let r2 = Range(match.range(at: 2), in: repoId),
-           let val = Double(repoId[r1]) {
+           let val = Double(repoId[r1]), val.isFinite, val > 0 {
             let unit = repoId[r2].uppercased()
-            if unit == "T" { totalParams = Int64(val * 1_000_000_000_000) }
-            else if unit == "B" { totalParams = Int64(val * 1_000_000_000) }
-            else if unit == "M" { totalParams = Int64(val * 1_000_000) }
+            let mult: Double = unit == "T" ? 1_000_000_000_000 : (unit == "B" ? 1_000_000_000 : (unit == "M" ? 1_000_000 : 0))
+            let scaled = val * mult
+            if scaled.isFinite && scaled > 0 && scaled < 1e16 {
+                totalParams = Int64(scaled)
+            }
         }
     }
 

@@ -1328,7 +1328,10 @@ def open_path_in_os(path: Path, reveal: bool = False) -> None:
     try:
         if sys.platform == "win32":
             if reveal and target.is_file():
-                subprocess.Popen(["explorer", f"/select,{str(target)}"])
+                # Pass raw command string so Explorer receives /select,"C:\path with spaces\file.mp4"
+                # instead of Python quoting the entire "/select,..." argument as one token.
+                safe_win_path = str(target).replace('"', "")
+                subprocess.Popen(f'explorer.exe /select,"{safe_win_path}"')
             else:
                 os.startfile(str(target))  # type: ignore[attr-defined]
         elif sys.platform == "darwin":

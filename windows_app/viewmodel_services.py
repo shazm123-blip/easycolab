@@ -420,53 +420,67 @@ class ViewModelServicesMixin:
                     env={**self._bridge_env(), "EASYCOLAB_ADMIN_PASSWORD": password},
                     creationflags=WIN_NO_WINDOW,
                 )
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    if line.startswith("WAKE_URL:"):
-                        url = line[len("WAKE_URL:") :].strip()
+                self._active_wake_proc = proc
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("WAKE_URL:"):
+                            url = line[len("WAKE_URL:") :].strip()
 
-                        def on_url(u: str = url) -> None:
-                            self.set_colab_server_url(u)
-                            self.set_admin_password(password)
-                            self.append_console_line(
-                                tr(
-                                    f"成功获取云端隧道地址: {self.masked_url(u)}",
-                                    f"Tunnel URL acquired: {self.masked_url(u)}",
+                            def on_url(u: str = url) -> None:
+                                self.set_colab_server_url(u)
+                                self.set_admin_password(password)
+                                self.append_console_line(
+                                    tr(
+                                        f"成功获取云端隧道地址: {self.masked_url(u)}",
+                                        f"Tunnel URL acquired: {self.masked_url(u)}",
+                                    )
                                 )
-                            )
-                            self.status_message = tr(
-                                f"云端 {gpu} 实例已唤醒就绪，正在同步模型状态...",
-                                f"Cloud {gpu} runtime is online! Syncing model status...",
-                            )
-                            self.state_changed.emit()
-
-                        self._dispatch_ui(on_url)
-                    elif line.startswith("WAKE_ERROR:"):
-                        err_txt = strip_emoji(line[len("WAKE_ERROR:") :].strip())
-
-                        def on_err(e: str = err_txt) -> None:
-                            loc_e = localize_server_text(e)
-                            msg_e = tr(f"唤醒失败: {loc_e}", f"Wake failed: {loc_e}")
-                            self.append_console_line(msg_e)
-                            self.status_message = msg_e
-                            self.state_changed.emit()
-
-                        self._dispatch_ui(on_err)
-                    else:
-                        clean = strip_emoji(line.replace("WAKE_LOG:", "").strip())
-                        if clean:
-
-                            def on_log(c: str = clean) -> None:
-                                loc_c = localize_server_text(c)
-                                self.append_console_line(loc_c)
-                                self.status_message = loc_c
+                                self.status_message = tr(
+                                    f"云端 {gpu} 实例已唤醒就绪，正在同步模型状态...",
+                                    f"Cloud {gpu} runtime is online! Syncing model status...",
+                                )
                                 self.state_changed.emit()
 
-                            self._dispatch_ui(on_log)
-                proc.wait(timeout=30)
+                            self._dispatch_ui(on_url)
+                        elif line.startswith("WAKE_ERROR:"):
+                            err_txt = strip_emoji(line[len("WAKE_ERROR:") :].strip())
+
+                            def on_err(e: str = err_txt) -> None:
+                                loc_e = localize_server_text(e)
+                                msg_e = tr(f"唤醒失败: {loc_e}", f"Wake failed: {loc_e}")
+                                self.append_console_line(msg_e)
+                                self.status_message = msg_e
+                                self.state_changed.emit()
+
+                            self._dispatch_ui(on_err)
+                        else:
+                            clean = strip_emoji(line.replace("WAKE_LOG:", "").strip())
+                            if clean:
+
+                                def on_log(c: str = clean) -> None:
+                                    loc_c = localize_server_text(c)
+                                    self.append_console_line(loc_c)
+                                    self.status_message = loc_c
+                                    self.state_changed.emit()
+
+                                self._dispatch_ui(on_log)
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                finally:
+                    if getattr(self, "_active_wake_proc", None) is proc:
+                        self._active_wake_proc = None
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
             except Exception as exc:
                 err_msg = str(exc)
                 self._dispatch_ui(
@@ -562,6 +576,19 @@ class ViewModelServicesMixin:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def stop_active_wake_process(self) -> None:
+        proc = getattr(self, "_active_wake_proc", None)
+        self._active_wake_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+            except Exception:
+                pass
+
     def disconnect_remote_colab(self) -> None:
         if self.is_releasing_colab:
             return
@@ -581,6 +608,8 @@ class ViewModelServicesMixin:
         self.state_changed.emit()
 
         base = self.normalized_base_url
+        self.stop_active_wake_process()
+        self.stop_comfy_local_proxy()
 
         def worker() -> None:
             if base:
@@ -595,14 +624,28 @@ class ViewModelServicesMixin:
 
             def apply_ui() -> None:
                 self.is_releasing_colab = False
-                self.set_colab_server_url("")
-                raw_msg = str(data.get("message") or data.get("error") or tr("已释放全部云端实例。", "All cloud runtimes released."))
+                stop_ok = bool(data.get("ok", False))
+                raw_msg = str(
+                    data.get("message")
+                    or data.get("error")
+                    or (
+                        tr("已释放全部云端实例。", "All cloud runtimes released.")
+                        if stop_ok
+                        else tr("释放云端实例未返回确认，请检查 Colab 控制台计费状态。", "Failed to confirm VM release; check Colab billing status.")
+                    )
+                )
                 msg = localize_server_text(strip_emoji(raw_msg))
-                self.reset_stale_remote_runtime_state(msg)
                 if data.get("paid_balance") is not None:
                     self.official_cu_balance = float(data["paid_balance"])
-                self.official_burn_rate = float(data.get("burn_rate_hourly") or 0.0)
-                self.active_vm_count = int(data.get("active_assignments") or 0)
+                if stop_ok:
+                    self.set_colab_server_url("")
+                    self.reset_stale_remote_runtime_state(msg)
+                    if data.get("burn_rate_hourly") is not None:
+                        self.official_burn_rate = float(data["burn_rate_hourly"])
+                    if data.get("active_assignments") is not None:
+                        self.active_vm_count = int(data["active_assignments"])
+                else:
+                    self.status_message = msg
                 self.append_console_line(msg)
                 self.state_changed.emit()
 
@@ -642,6 +685,7 @@ class ViewModelServicesMixin:
         self._save_setting("customModels", serialized)
 
     def _merge_remote_custom_models(self, remote_list: list) -> None:
+        prev_sig = [(s.id, s.repo_id, s.include_pattern, s.modality.value, s.name_zh) for s in self.custom_models]
         by_id: Dict[str, OpenModelSpec] = {s.id: s for s in self.custom_models}
         remote_ids: List[str] = []
         for item in remote_list:
@@ -649,10 +693,13 @@ class ViewModelServicesMixin:
                 spec = OpenModelSpec.from_custom_dict(item)
                 by_id[spec.id] = spec
                 MODEL_SPEC_MAP[spec.id] = spec
-                remote_ids.append(spec.id)
+                if spec.id not in remote_ids:
+                    remote_ids.append(spec.id)
         ordered = remote_ids + [s.id for s in self.custom_models if s.id not in remote_ids]
         self.custom_models = [by_id[mid] for mid in ordered if mid in by_id]
-        self._save_persisted_custom_models()
+        new_sig = [(s.id, s.repo_id, s.include_pattern, s.modality.value, s.name_zh) for s in self.custom_models]
+        if new_sig != prev_sig:
+            self._save_persisted_custom_models()
 
     _UNSUPPORTED_HF_PIPELINE_TAGS = {
         "image-to-3d", "text-to-3d", "image-segmentation", "object-detection",
@@ -788,16 +835,17 @@ class ViewModelServicesMixin:
             results: list = []
             if self.is_connected and base:
                 try:
+                    req_headers = {"X-HF-Token": tok} if tok else None
                     r = self._admin_request(
                         "GET",
                         f"{base}/minimax_api/hf_trending",
                         params={
                             "category": cat,
                             "limit": 14,
-                            "hf_token": tok,
                             "force_refresh": "true" if force_refresh else "false",
                             "search_query": sq,
                         },
+                        headers=req_headers,
                         timeout=12,
                     )
                     if r.status_code == 200:
@@ -831,16 +879,17 @@ class ViewModelServicesMixin:
                 else:
                     qpaths = [f"/api/models?sort=trendingScore&direction=-1&limit=22{search_qs}{expand_qs}"]
 
-                headers = {"User-Agent": "EasyColab-Windows/2.0", "Accept": "application/json"}
-                if tok:
-                    headers["Authorization"] = f"Bearer {tok}"
+                base_headers = {"User-Agent": "EasyColab-Windows/2.0", "Accept": "application/json"}
 
                 seen = set()
                 for qpath in qpaths:
                     raw_arr = None
                     for host in ("https://huggingface.co", "https://hf-mirror.com"):
                         try:
-                            resp = requests.get(f"{host}{qpath}", headers=headers, timeout=10)
+                            req_headers = dict(base_headers)
+                            if tok and host == "https://huggingface.co":
+                                req_headers["Authorization"] = f"Bearer {tok}"
+                            resp = requests.get(f"{host}{qpath}", headers=req_headers, timeout=10)
                             if resp.status_code == 200 and isinstance(resp.json(), list):
                                 raw_arr = resp.json()
                                 break
@@ -924,10 +973,12 @@ class ViewModelServicesMixin:
         def worker() -> None:
             if self.is_connected and base:
                 try:
+                    req_headers = {"X-HF-Token": tok} if tok else None
                     r = self._admin_request(
                         "GET",
                         f"{base}/minimax_api/hf_model_detail",
-                        params={"repo_id": clean_id, "hf_token": tok},
+                        params={"repo_id": clean_id},
+                        headers=req_headers,
                         timeout=14,
                     )
                     if r.status_code == 200:
@@ -939,14 +990,15 @@ class ViewModelServicesMixin:
                 except Exception:
                     pass
 
-            headers = {"User-Agent": "EasyColab-Windows/2.0", "Accept": "application/json"}
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
+            base_headers = {"User-Agent": "EasyColab-Windows/2.0", "Accept": "application/json"}
 
             meta = None
             for host in ("https://huggingface.co", "https://hf-mirror.com"):
                 try:
-                    resp = requests.get(f"{host}/api/models/{clean_id}?blobs=true", headers=headers, timeout=12)
+                    req_headers = dict(base_headers)
+                    if tok and host == "https://huggingface.co":
+                        req_headers["Authorization"] = f"Bearer {tok}"
+                    resp = requests.get(f"{host}/api/models/{clean_id}?blobs=true", headers=req_headers, timeout=12)
                     if resp.status_code == 200 and isinstance(resp.json(), dict):
                         meta = resp.json()
                         break
@@ -1041,7 +1093,10 @@ class ViewModelServicesMixin:
             readme_excerpt = ""
             for host in ("https://huggingface.co", "https://hf-mirror.com"):
                 try:
-                    r_resp = requests.get(f"{host}/{rid}/raw/main/README.md", headers=headers, timeout=6)
+                    r_headers = dict(base_headers)
+                    if tok and host == "https://huggingface.co":
+                        r_headers["Authorization"] = f"Bearer {tok}"
+                    r_resp = requests.get(f"{host}/{rid}/raw/main/README.md", headers=r_headers, timeout=6)
                     if r_resp.status_code == 200:
                         raw_md = r_resp.text[:32768]
                         if raw_md.startswith("---"):
@@ -1354,6 +1409,150 @@ class ViewModelServicesMixin:
 
     # ─── ComfyUI Studio Actions ──────────────────────────────────────────────
 
+    def _resolve_comfy_proxy_cmd(self, target_url: str) -> Optional[List[str]]:
+        exe_dir = Path(sys.executable).resolve().parent
+        pkg_parent = Path(__file__).resolve().parent.parent
+        if os.environ.get("EASYCOLAB_USE_PYTHON_BRIDGE") != "1":
+            bin_name = "easycolab-bridge.exe" if sys.platform == "win32" else "easycolab-bridge"
+            for rbin in (
+                exe_dir / bin_name,
+                exe_dir / "_internal" / bin_name,
+                pkg_parent / "rust" / "easycolab-bridge" / "target" / "release" / bin_name,
+                pkg_parent / "rust" / "easycolab-bridge" / "target" / "debug" / bin_name,
+            ):
+                if rbin.is_file() and (sys.platform == "win32" or os.access(rbin, os.X_OK)):
+                    return [str(rbin), "comfy_proxy", "--target", target_url, "--port", "0", "--password-stdin"]
+
+        proxy_py = resolve_resource_path("comfy_local_proxy.py")
+        env_internal = os.environ.get("EASYCOLAB_INTERNAL_DIR", "").strip()
+        embedded_candidates = [
+            pkg_parent / "runtime" / "python.exe",
+            exe_dir / "_internal" / "runtime" / "python.exe",
+            exe_dir / "runtime" / "python.exe",
+        ]
+        if env_internal:
+            embedded_candidates.insert(0, Path(env_internal) / "runtime" / "python.exe")
+        if proxy_py.is_file():
+            for py_exe in embedded_candidates:
+                if py_exe.is_file():
+                    return [str(py_exe), "-X", "utf8", str(proxy_py), "--target", target_url, "--port", "0", "--password-stdin"]
+
+        if getattr(sys, "frozen", False):
+            cur_exe = Path(sys.executable).resolve()
+            if cur_exe.stem.lower().startswith("python") and proxy_py.is_file():
+                return [str(cur_exe), "-X", "utf8", str(proxy_py), "--target", target_url, "--port", "0", "--password-stdin"]
+            return [str(sys.executable), "--comfy-proxy", "--target", target_url, "--port", "0", "--password-stdin"]
+
+        if proxy_py.is_file():
+            return [sys.executable, str(proxy_py), "--target", target_url, "--port", "0", "--password-stdin"]
+        return None
+
+    def stop_comfy_local_proxy(self) -> None:
+        proc = getattr(self, "_comfy_proxy_proc", None)
+        self._comfy_proxy_proc = None
+        self._comfy_proxy_port = 0
+        self._comfy_proxy_target = ""
+        self._comfy_proxy_password = ""
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+
+    def open_comfy_in_browser(self, target_url: Optional[str] = None) -> None:
+        target_raw = (target_url or self.comfy_public_url or "").strip()
+        if not target_raw:
+            return
+        password = (self.admin_password or "").strip()
+        if not password:
+            webbrowser.open(target_raw)
+            return
+
+        proc = getattr(self, "_comfy_proxy_proc", None)
+        if (
+            proc is not None
+            and proc.poll() is None
+            and getattr(self, "_comfy_proxy_port", 0) > 0
+            and getattr(self, "_comfy_proxy_target", "") == target_raw
+            and getattr(self, "_comfy_proxy_password", "") == password
+        ):
+            webbrowser.open(f"http://127.0.0.1:{self._comfy_proxy_port}")
+            return
+
+        cmd = self._resolve_comfy_proxy_cmd(target_raw)
+        if not cmd:
+            webbrowser.open(target_raw)
+            return
+
+        self.stop_comfy_local_proxy()
+
+        def worker() -> None:
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            bound_port = 0
+            p = None
+            try:
+                p = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=WIN_NO_WINDOW,
+                )
+                assert p.stdin is not None and p.stdout is not None
+                p.stdin.write((password + "\n").encode("utf-8"))
+                p.stdin.flush()
+                p.stdin.close()
+
+                ready_event = threading.Event()
+                port_box = [0]
+
+                def _drain_stdout() -> None:
+                    try:
+                        assert p is not None and p.stdout is not None
+                        for raw_line in p.stdout:
+                            if not ready_event.is_set():
+                                txt = raw_line.decode("utf-8", errors="ignore").strip()
+                                if txt.startswith("PROXY_READY:"):
+                                    try:
+                                        port_box[0] = int(txt.split(":", 1)[1].strip())
+                                    except ValueError:
+                                        port_box[0] = 0
+                                    ready_event.set()
+                    except Exception:
+                        pass
+                    finally:
+                        ready_event.set()
+
+                threading.Thread(target=_drain_stdout, daemon=True).start()
+                ready_event.wait(timeout=5.0)
+                bound_port = port_box[0]
+            except Exception:
+                bound_port = 0
+
+            if p is not None and bound_port > 0 and p.poll() is None:
+                self._comfy_proxy_proc = p
+                self._comfy_proxy_port = bound_port
+                self._comfy_proxy_target = target_raw
+                self._comfy_proxy_password = password
+                webbrowser.open(f"http://127.0.0.1:{bound_port}")
+            else:
+                if p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                webbrowser.open(target_raw)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def start_comfyui(self, force_restart: bool = False, auto_open_browser: bool = True) -> None:
         base = self.normalized_base_url
         if not self.is_connected or not base:
@@ -1397,7 +1596,7 @@ class ViewModelServicesMixin:
                     pub_url = str(comfy.get("public_url") or "")
                     if comfy.get("is_running") and pub_url and not comfy.get("is_starting"):
                         if auto_open_browser:
-                            webbrowser.open(pub_url)
+                            self._dispatch_ui(lambda u=pub_url: self.open_comfy_in_browser(u))
                         break
             except Exception as exc:
                 msg = tr(f"启动 ComfyUI 异常：{exc}", f"Error starting ComfyUI: {exc}")
@@ -1528,15 +1727,28 @@ class ViewModelServicesMixin:
                 if r.status_code == 200:
                     data = r.json()
                     self._dispatch_ui(lambda: self._apply_status_response(data, update_status_msg=True))
-                while True:
+                consecutive_poll_errors = 0
+                poll_deadline = time.time() + 1800.0
+                while self.is_connected and time.time() < poll_deadline:
                     time.sleep(1.5)
-                    sr = self._admin_request("GET",
-                        f"{base}/minimax_api/status",
-                        params={"model_id": self.selected_model_id},
-                        timeout=22,
-                    )
+                    try:
+                        sr = self._admin_request(
+                            "GET",
+                            f"{base}/minimax_api/status",
+                            params={"model_id": self.selected_model_id},
+                            timeout=22,
+                        )
+                    except Exception:
+                        consecutive_poll_errors += 1
+                        if consecutive_poll_errors >= 10:
+                            break
+                        continue
                     if sr.status_code != 200:
-                        break
+                        consecutive_poll_errors += 1
+                        if consecutive_poll_errors >= 10:
+                            break
+                        continue
+                    consecutive_poll_errors = 0
                     sdata = sr.json()
                     self._dispatch_ui(lambda sd=sdata: self._apply_status_response(sd, update_status_msg=False))
                     comfy = sdata.get("comfyui") or {}
@@ -1617,7 +1829,7 @@ class ViewModelServicesMixin:
                     if not busy:
                         pub_url = str(comfy.get("public_url") or "")
                         if open_when_ready and comfy.get("is_running") and pub_url:
-                            webbrowser.open(pub_url)
+                            self._dispatch_ui(lambda u=pub_url: self.open_comfy_in_browser(u))
                         break
             except Exception as exc:
                 self._dispatch_ui(

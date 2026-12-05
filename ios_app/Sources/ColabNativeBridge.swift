@@ -39,6 +39,7 @@ struct NativeOAuthSessionRequest {
 private struct PendingPKCEState: Codable {
     var verifier: String
     var redirectURI: String
+    var state: String?
 }
 
 private struct RuntimeSessionRecord: Codable {
@@ -98,6 +99,7 @@ actor ColabNativeBridge {
     private let keychainAccount = "primary_google_oauth"
     private var pendingPKCEVerifier: String? = nil
     private var pendingRedirectURI: String? = nil
+    private var pendingOAuthState: String? = nil
 
     // Runtime-decoded installed-app OAuth parameters (avoids plaintext secret scanning false positives)
     private static let encodedClientIdBytes: [UInt8] = [
@@ -116,8 +118,11 @@ actor ColabNativeBridge {
 
     private var supportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("EasyColab", isDirectory: true)
+        var dir = base.appendingPathComponent("EasyColab", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? dir.setResourceValues(rv)
         return dir
     }
 
@@ -180,8 +185,11 @@ actor ColabNativeBridge {
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(addQuery as CFDictionary, nil)
-        // Always mirror to protected app support file for Simulator / ad-hoc environments without keychain entitlement
-        if status != errSecSuccess || true {
+        if status == errSecSuccess {
+            // Remove any legacy plaintext fallback copy once Keychain storage succeeds
+            try? FileManager.default.removeItem(at: fallbackCredsFile)
+        } else {
+            // Fallback only for Simulator / ad-hoc environments lacking Keychain entitlement
             try? data.write(to: fallbackCredsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
@@ -287,11 +295,14 @@ actor ColabNativeBridge {
 
         pendingPKCEVerifier = verifier
         pendingRedirectURI = redirectURI
-        if let stateData = try? JSONEncoder().encode(PendingPKCEState(verifier: verifier, redirectURI: redirectURI)) {
+        pendingOAuthState = stateStr
+        if let stateData = try? JSONEncoder().encode(PendingPKCEState(verifier: verifier, redirectURI: redirectURI, state: stateStr)) {
             try? stateData.write(to: pkceFile, options: .atomic)
         }
 
-        var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        guard var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth") else {
+            throw ColabBridgeError.invalidAuthURL
+        }
         var qItems = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: client.clientId),
@@ -321,22 +332,28 @@ actor ColabNativeBridge {
             return NativeAuthStatus(ok: false, loggedIn: false, email: "", activeAssignments: 0, error: "Empty code")
         }
 
+        let persistedState: PendingPKCEState? = {
+            guard let data = try? Data(contentsOf: pkceFile) else { return nil }
+            return try? JSONDecoder().decode(PendingPKCEState.self, from: data)
+        }()
+
         var code = trimmed
-        if trimmed.contains(":/") || trimmed.contains("code=") || trimmed.contains("error="),
+        let isCallbackURL = trimmed.contains(":/") || trimmed.contains("code=") || trimmed.contains("error=")
+        if isCallbackURL,
            let cbURL = URL(string: trimmed),
            let cbComps = URLComponents(url: cbURL, resolvingAgainstBaseURL: false) {
             if let oauthErr = cbComps.queryItems?.first(where: { $0.name == "error" })?.value, !oauthErr.isEmpty {
                 return NativeAuthStatus(ok: false, loggedIn: false, email: "", activeAssignments: 0, error: oauthErr)
             }
+            let expectedState = pendingOAuthState ?? persistedState?.state ?? ""
+            let callbackState = cbComps.queryItems?.first(where: { $0.name == "state" })?.value ?? ""
+            if !expectedState.isEmpty && callbackState != expectedState {
+                return NativeAuthStatus(ok: false, loggedIn: false, email: "", activeAssignments: 0, error: L("OAuth 状态校验失败（可能存在跨站伪造），请重新发起登录", "OAuth state mismatch; please restart sign-in"))
+            }
             if let extracted = cbComps.queryItems?.first(where: { $0.name == "code" })?.value, !extracted.isEmpty {
                 code = extracted
             }
         }
-
-        let persistedState: PendingPKCEState? = {
-            guard let data = try? Data(contentsOf: pkceFile) else { return nil }
-            return try? JSONDecoder().decode(PendingPKCEState.self, from: data)
-        }()
 
         let verifier = pendingPKCEVerifier
             ?? persistedState?.verifier
@@ -432,13 +449,27 @@ actor ColabNativeBridge {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let newToken = json["access_token"] as? String else {
-            throw ColabBridgeError.notLoggedIn
+        let rawErr = String(data: data, encoding: .utf8) ?? ""
+        guard code == 200 else {
+            let lowerErr = rawErr.lowercased()
+            if (code == 400 || code == 401) && (
+                lowerErr.contains("invalid_grant") ||
+                lowerErr.contains("unauthorized_client") ||
+                lowerErr.contains("invalid_client")
+            ) {
+                throw ColabBridgeError.notLoggedIn
+            }
+            throw ColabBridgeError.httpError(code, rawErr)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newToken = json["access_token"] as? String, !newToken.isEmpty else {
+            throw ColabBridgeError.invalidResponse("Empty access_token in OAuth refresh response")
         }
         let expiresIn = (json["expires_in"] as? Double) ?? 3500.0
         creds.accessToken = newToken
+        if let rotatedRefresh = json["refresh_token"] as? String, !rotatedRefresh.isEmpty {
+            creds.refreshToken = rotatedRefresh
+        }
         creds.expiryTimestamp = Date().timeIntervalSince1970 + expiresIn - 60
         if creds.email.isEmpty {
             creds.email = await fetchUserEmail(accessToken: newToken)
@@ -481,14 +512,19 @@ actor ColabNativeBridge {
         timeout: TimeInterval = 45
     ) async throws -> [String: Any] {
         let creds = try await validAccessToken()
-        var comps = URLComponents(string: colabDomain + path)!
+        guard var comps = URLComponents(string: colabDomain + path) else {
+            throw ColabBridgeError.invalidResponse("Invalid Colab tunnel URL path: \(path)")
+        }
         var allItems = queryItems
         if !allItems.contains(where: { $0.name == "authuser" }) {
             allItems.append(URLQueryItem(name: "authuser", value: "0"))
         }
         comps.queryItems = allItems
 
-        var req = URLRequest(url: comps.url!)
+        guard let reqURL = comps.url else {
+            throw ColabBridgeError.invalidResponse("Failed to construct Colab tunnel URL")
+        }
+        var req = URLRequest(url: reqURL)
         req.httpMethod = method
         req.timeoutInterval = timeout
         req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
@@ -560,19 +596,26 @@ actor ColabNativeBridge {
         return (res["assignments"] as? [[String: Any]]) ?? []
     }
 
-    private func unassignEndpoint(_ endpoint: String) async {
-        guard !endpoint.isEmpty else { return }
+    @discardableResult
+    private func unassignEndpoint(_ endpoint: String) async -> Bool {
+        guard !endpoint.isEmpty else { return true }
         do {
             let getResp = try await colabTunnelRequest(path: "/tun/m/unassign/\(endpoint)", method: "GET", timeout: 20)
-            if let xsrf = getResp["token"] as? String, !xsrf.isEmpty {
-                _ = try await colabTunnelRequest(
-                    path: "/tun/m/unassign/\(endpoint)",
-                    method: "POST",
-                    extraHeaders: ["X-Goog-Colab-Token": xsrf],
-                    timeout: 25
-                )
+            guard let xsrf = getResp["token"] as? String, !xsrf.isEmpty else {
+                return false
             }
-        } catch {}
+            _ = try await colabTunnelRequest(
+                path: "/tun/m/unassign/\(endpoint)",
+                method: "POST",
+                extraHeaders: ["X-Goog-Colab-Token": xsrf],
+                timeout: 25
+            )
+            return true
+        } catch ColabBridgeError.httpError(let code, _) where code == 404 {
+            return true
+        } catch {
+            return false
+        }
     }
 
     func stopAll() async -> NativeAuthStatus {
@@ -580,6 +623,10 @@ actor ColabNativeBridge {
             return NativeAuthStatus(ok: false, loggedIn: false, email: "", activeAssignments: 0, error: "Not logged in")
         }
         var stoppedCount = 0
+        var failedCount = 0
+        var attemptedEndpoints = Set<String>()
+        var listErr: String? = nil
+
         if let rec = loadSessionRecord() {
             // Trigger quick ComfyUI Google Drive sync before shutdown if running
             _ = try? await executeCodeOnKernel(
@@ -595,26 +642,48 @@ actor ColabNativeBridge {
                 """,
                 timeout: 15
             )
-            await unassignEndpoint(rec.endpoint)
-            saveSessionRecord(nil)
-            stoppedCount += 1
-        }
-
-        if let assignments = try? await listAssignments() {
-            for item in assignments {
-                if let ep = item["endpoint"] as? String, !ep.isEmpty {
-                    await unassignEndpoint(ep)
-                    stoppedCount += 1
-                }
+            attemptedEndpoints.insert(rec.endpoint)
+            if await unassignEndpoint(rec.endpoint) {
+                saveSessionRecord(nil)
+                stoppedCount += 1
+            } else {
+                failedCount += 1
             }
         }
 
+        do {
+            let assignments = try await listAssignments()
+            for item in assignments {
+                if let ep = item["endpoint"] as? String, !ep.isEmpty, !attemptedEndpoints.contains(ep) {
+                    attemptedEndpoints.insert(ep)
+                    if await unassignEndpoint(ep) {
+                        stoppedCount += 1
+                    } else {
+                        failedCount += 1
+                    }
+                }
+            }
+        } catch {
+            listErr = error.localizedDescription
+        }
+
         var status = await fetchAuthStatus()
-        let rate = status.burnRateHourly ?? 0.0
-        status.message = L(
-            "已彻底释放全部云端实例 (\(stoppedCount) 台)！当前计费速率: \(String(format: "%.2f", rate)) CU/h",
-            "Terminated all cloud instances (\(stoppedCount)). Current burn rate: \(String(format: "%.2f", rate)) CU/h"
-        )
+        let fullyConfirmed = (failedCount == 0 && listErr == nil && status.ok && status.activeAssignments == 0)
+        if fullyConfirmed {
+            let rate = status.burnRateHourly ?? 0.0
+            status.message = L(
+                "已彻底释放全部云端实例 (\(stoppedCount) 台)！当前计费速率: \(String(format: "%.2f", rate)) CU/h",
+                "Terminated all cloud instances (\(stoppedCount)). Current burn rate: \(String(format: "%.2f", rate)) CU/h"
+            )
+        } else {
+            status.ok = false
+            let detail = listErr ?? status.error ?? (failedCount > 0 ? "Failed to unassign \(failedCount) instance(s)" : "Active instances remaining: \(status.activeAssignments)")
+            status.error = detail
+            status.message = L(
+                "未能确认所有云端实例已释放（已停止 \(stoppedCount) 台，剩余 \(status.activeAssignments) 台）：\(detail)。请检查网络并重试，或前往 Colab 网页确认停机。",
+                "Could not confirm all cloud instances terminated (stopped \(stoppedCount), remaining \(status.activeAssignments)): \(detail). Retry or check Colab web UI."
+            )
+        }
         return status
     }
 
@@ -684,7 +753,7 @@ actor ColabNativeBridge {
 
     private func waitForRuntimeReady(_ session: RuntimeSessionRecord, timeoutSeconds: TimeInterval) async -> Bool {
         let base = session.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var comps = URLComponents(string: "\(base)/api/kernels")!
+        guard var comps = URLComponents(string: "\(base)/api/kernels") else { return false }
         comps.queryItems = [
             URLQueryItem(name: "authuser", value: "0"),
             URLQueryItem(name: "colab-runtime-proxy-token", value: session.token)
@@ -717,11 +786,16 @@ actor ColabNativeBridge {
     private func uploadFileToColab(session: RuntimeSessionRecord, data: Data, remotePath: String) async throws {
         let cleanRemote = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let base = session.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var comps = URLComponents(string: "\(base)/api/contents/\(cleanRemote)")!
+        guard var comps = URLComponents(string: "\(base)/api/contents/\(cleanRemote)") else {
+            throw ColabBridgeError.invalidResponse("Invalid Colab upload URL")
+        }
         comps.queryItems = [
             URLQueryItem(name: "authuser", value: "0"),
             URLQueryItem(name: "colab-runtime-proxy-token", value: session.token)
         ]
+        guard let uploadURL = comps.url else {
+            throw ColabBridgeError.invalidResponse("Failed to build Colab upload URL")
+        }
         let filename = (cleanRemote as NSString).lastPathComponent
         let payload: [String: Any] = [
             "name": filename,
@@ -732,7 +806,7 @@ actor ColabNativeBridge {
             "chunk": 1
         ]
 
-        var req = URLRequest(url: comps.url!)
+        var req = URLRequest(url: uploadURL)
         req.httpMethod = "PUT"
         req.timeoutInterval = 45
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -756,10 +830,14 @@ actor ColabNativeBridge {
             ? "drive"
             : (creds.scopes.contains(where: { $0.contains("drive.file") }) ? "drive.file" : "")
         guard !driveScope.isEmpty else { return nil }
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        let expiryStr = fmt.string(from: Date(timeIntervalSince1970: creds.expiryTimestamp))
         let tokObj: [String: String] = [
             "access_token": creds.accessToken,
             "token_type": "Bearer",
-            "refresh_token": creds.refreshToken
+            "refresh_token": creds.refreshToken,
+            "expiry": expiryStr
         ]
         guard let tokData = try? JSONSerialization.data(withJSONObject: tokObj),
               let tokStr = String(data: tokData, encoding: .utf8) else { return nil }
@@ -774,46 +852,58 @@ actor ColabNativeBridge {
         ].joined(separator: "\n")
     }
 
-    private func resolveOrStartKernelId(session: RuntimeSessionRecord, cleanExtra: Bool = false) async throws -> String {
+    private func resolveOrStartKernelId(
+        session: RuntimeSessionRecord,
+        cleanExtra: Bool = false,
+        forceNew: Bool = false
+    ) async throws -> String {
         let base = session.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var comps = URLComponents(string: "\(base)/api/kernels")!
+        guard var comps = URLComponents(string: "\(base)/api/kernels") else {
+            throw ColabBridgeError.invalidResponse("Invalid Jupyter kernels URL")
+        }
         comps.queryItems = [
             URLQueryItem(name: "authuser", value: "0"),
             URLQueryItem(name: "colab-runtime-proxy-token", value: session.token)
         ]
+        guard let kernelsURL = comps.url else {
+            throw ColabBridgeError.invalidResponse("Failed to build Jupyter kernels URL")
+        }
 
-        var listReq = URLRequest(url: comps.url!)
-        listReq.timeoutInterval = 15
-        listReq.setValue("application/json", forHTTPHeaderField: "Accept")
-        listReq.setValue("colab-cli", forHTTPHeaderField: "X-Colab-Client-Agent")
-        listReq.setValue(session.token, forHTTPHeaderField: "X-Colab-Runtime-Proxy-Token")
-        listReq.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
+        if !forceNew {
+            var listReq = URLRequest(url: kernelsURL)
+            listReq.timeoutInterval = 15
+            listReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            listReq.setValue("colab-cli", forHTTPHeaderField: "X-Colab-Client-Agent")
+            listReq.setValue(session.token, forHTTPHeaderField: "X-Colab-Runtime-Proxy-Token")
+            listReq.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
 
-        if let (lData, lResp) = try? await URLSession.shared.data(for: listReq),
-           (lResp as? HTTPURLResponse)?.statusCode == 200,
-           let arr = try? JSONSerialization.jsonObject(with: lData) as? [[String: Any]],
-           !arr.isEmpty {
-            let ids = arr.compactMap { $0["id"] as? String }
-            if let primary = (session.kernelId != nil && ids.contains(session.kernelId!)) ? session.kernelId! : ids.first {
-                if cleanExtra {
-                    for extra in ids where extra != primary {
-                        var delComps = URLComponents(string: "\(base)/api/kernels/\(extra)")!
-                        delComps.queryItems = comps.queryItems
-                        var delReq = URLRequest(url: delComps.url!)
-                        delReq.httpMethod = "DELETE"
-                        delReq.timeoutInterval = 6
-                        delReq.setValue("colab-cli", forHTTPHeaderField: "X-Colab-Client-Agent")
-                        delReq.setValue(session.token, forHTTPHeaderField: "X-Colab-Runtime-Proxy-Token")
-                        delReq.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
-                        _ = try? await URLSession.shared.data(for: delReq)
+            if let (lData, lResp) = try? await URLSession.shared.data(for: listReq),
+               (lResp as? HTTPURLResponse)?.statusCode == 200,
+               let arr = try? JSONSerialization.jsonObject(with: lData) as? [[String: Any]],
+               !arr.isEmpty {
+                let ids = arr.compactMap { $0["id"] as? String }
+                if let primary = (session.kernelId != nil && ids.contains(session.kernelId!)) ? session.kernelId! : ids.first {
+                    if cleanExtra {
+                        for extra in ids where extra != primary {
+                            guard var delComps = URLComponents(string: "\(base)/api/kernels/\(extra)") else { continue }
+                            delComps.queryItems = comps.queryItems
+                            guard let delURL = delComps.url else { continue }
+                            var delReq = URLRequest(url: delURL)
+                            delReq.httpMethod = "DELETE"
+                            delReq.timeoutInterval = 6
+                            delReq.setValue("colab-cli", forHTTPHeaderField: "X-Colab-Client-Agent")
+                            delReq.setValue(session.token, forHTTPHeaderField: "X-Colab-Runtime-Proxy-Token")
+                            delReq.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
+                            _ = try? await URLSession.shared.data(for: delReq)
+                        }
                     }
+                    return primary
                 }
-                return primary
             }
         }
 
         // Start a new python3 kernel
-        var startReq = URLRequest(url: comps.url!)
+        var startReq = URLRequest(url: kernelsURL)
         startReq.httpMethod = "POST"
         startReq.timeoutInterval = 25
         startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -842,19 +932,20 @@ actor ColabNativeBridge {
             if let dict = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] {
                 return dict
             }
-            // Jupyter Default binary protocol: big-endian UInt32 nbufs + offsets
+            // Jupyter Default binary protocol: big-endian UInt32 nbufs + offsets (overflow-safe)
             guard bytes.count >= 12 else { return nil }
-            let nbufs = bytes.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-            guard nbufs >= 1, bytes.count >= Int(4 * (nbufs + 1)) else { return nil }
+            let nbufs = UInt64(bytes.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
+            let headerBytes = (nbufs &+ 1) &* 4
+            guard nbufs >= 1, nbufs < 65_536, UInt64(bytes.count) >= headerBytes else { return nil }
             let o0Start = 4
-            let o0 = bytes[o0Start..<(o0Start + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-            let o1: UInt32
+            let o0 = UInt64(bytes[o0Start..<(o0Start + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
+            let o1: UInt64
             if nbufs >= 2 {
-                o1 = bytes[8..<12].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                o1 = UInt64(bytes[8..<12].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
             } else {
-                o1 = UInt32(bytes.count)
+                o1 = UInt64(bytes.count)
             }
-            guard o0 <= o1, Int(o1) <= bytes.count else { return nil }
+            guard o0 <= o1, o1 <= UInt64(bytes.count) else { return nil }
             let jsonSlice = bytes[Int(o0)..<Int(o1)]
             return try? JSONSerialization.jsonObject(with: jsonSlice) as? [String: Any]
         @unknown default:
@@ -866,9 +957,10 @@ actor ColabNativeBridge {
         session: RuntimeSessionRecord,
         code: String,
         timeout: TimeInterval,
+        forceNewKernel: Bool = false,
         onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> [String] {
-        let kernelId = try await resolveOrStartKernelId(session: session, cleanExtra: true)
+        let kernelId = try await resolveOrStartKernelId(session: session, cleanExtra: !forceNewKernel, forceNew: forceNewKernel)
         let sessionId = session.sessionId ?? UUID().uuidString.lowercased()
         var updated = session
         updated.kernelId = kernelId
@@ -885,15 +977,20 @@ actor ColabNativeBridge {
             wsBase = "wss://" + httpBase
         }
 
-        var comps = URLComponents(string: "\(wsBase)/api/kernels/\(kernelId)/channels")!
+        guard var comps = URLComponents(string: "\(wsBase)/api/kernels/\(kernelId)/channels") else {
+            throw ColabBridgeError.invalidResponse("Invalid Jupyter WebSocket URL")
+        }
         comps.queryItems = [
             URLQueryItem(name: "session_id", value: sessionId),
             URLQueryItem(name: "token", value: session.token),
             URLQueryItem(name: "colab-runtime-proxy-token", value: session.token),
             URLQueryItem(name: "authuser", value: "0")
         ]
+        guard let wsURL = comps.url else {
+            throw ColabBridgeError.invalidResponse("Failed to construct Jupyter WebSocket URL")
+        }
 
-        var wsReq = URLRequest(url: comps.url!)
+        var wsReq = URLRequest(url: wsURL)
         wsReq.timeoutInterval = 30
         wsReq.setValue("colab-cli", forHTTPHeaderField: "X-Colab-Client-Agent")
         wsReq.setValue(session.token, forHTTPHeaderField: "X-Colab-Runtime-Proxy-Token")
@@ -901,7 +998,33 @@ actor ColabNativeBridge {
 
         let wsTask = URLSession.shared.webSocketTask(with: wsReq)
         wsTask.resume()
-        defer { wsTask.cancel(with: .normalClosure, reason: nil) }
+
+        // Enforce overall timeout by canceling wsTask (immediately unblocks wsTask.receive())
+        // and send periodic pings during quiet installs so proxies do not drop idle sockets.
+        let watchdogTask = Task {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !Task.isCancelled {
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 {
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    break
+                }
+                let sleepSec = min(remaining, 20.0)
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, sleepSec) * 1_000_000_000))
+                if Task.isCancelled { break }
+                if deadline.timeIntervalSinceNow <= 0 {
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    break
+                }
+                wsTask.sendPing { _ in }
+            }
+        }
+        var postReplyGraceTask: Task<Void, Never>? = nil
+        defer {
+            watchdogTask.cancel()
+            postReplyGraceTask?.cancel()
+            wsTask.cancel(with: .normalClosure, reason: nil)
+        }
 
         let msgId = UUID().uuidString.lowercased()
         let isoNow = ISO8601DateFormatter().string(from: Date())
@@ -928,30 +1051,27 @@ actor ColabNativeBridge {
         ]
 
         let reqData = try JSONSerialization.data(withJSONObject: execMsg)
-        let reqText = String(data: reqData, encoding: .utf8)!
+        guard let reqText = String(data: reqData, encoding: .utf8) else {
+            throw ColabBridgeError.invalidResponse("Failed to encode Jupyter execute_request")
+        }
         try await wsTask.send(.string(reqText))
 
         var collectedLines: [String] = []
+        var sawExecuteReply = false
         let deadline = Date().addingTimeInterval(timeout)
 
         while Date() < deadline {
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { break }
-
-            let wsMsg = try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
-                group.addTask { try await wsTask.receive() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(min(remaining, 25.0) * 1_000_000_000))
-                    throw URLError(.timedOut)
+            let wsMsg: URLSessionWebSocketTask.Message
+            do {
+                wsMsg = try await wsTask.receive()
+            } catch {
+                if sawExecuteReply {
+                    break
                 }
-                do {
-                    let first = try await group.next()!
-                    group.cancelAll()
-                    return first
-                } catch {
-                    group.cancelAll()
-                    throw error
+                if Date() >= deadline {
+                    throw ColabBridgeError.kernelTimeout(L("云端内核执行超时", "Cloud kernel execution timed out"))
                 }
+                throw error
             }
 
             guard let msg = Self.decodeJupyterWSMessage(wsMsg) else { continue }
@@ -979,8 +1099,19 @@ actor ColabNativeBridge {
                 collectedLines.append(errLine)
                 onStdoutLine?(errLine)
                 return collectedLines
-            } else if msgType == "execute_reply" {
+            } else if msgType == "status",
+                      (content["execution_state"] as? String) == "idle",
+                      sawExecuteReply {
                 break
+            } else if msgType == "execute_reply" {
+                sawExecuteReply = true
+                // Allow buffered iopub `stream` / `status: idle` frames to arrive before closing.
+                postReplyGraceTask = Task {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    if !Task.isCancelled {
+                        wsTask.cancel(with: .normalClosure, reason: nil)
+                    }
+                }
             }
         }
         return collectedLines
@@ -989,6 +1120,8 @@ actor ColabNativeBridge {
     func wakeAndDeploy(
         gpuType: String,
         appPyData: Data,
+        runtimeAuthPyData: Data? = nil,
+        adminPassword: String = "",
         onLog: @escaping @Sendable (String) -> Void
     ) async throws -> String {
         _ = try await validAccessToken()
@@ -1062,6 +1195,27 @@ actor ColabNativeBridge {
         }
         if let err = lastUploadErr { throw err }
 
+        if let authPyData = runtimeAuthPyData, !authPyData.isEmpty {
+            for attempt in 0..<3 {
+                do {
+                    try await uploadFileToColab(session: targetSession, data: authPyData, remotePath: "content/runtime_auth.py")
+                    break
+                } catch {
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    } else {
+                        throw error
+                    }
+                }
+            }
+        }
+
+        let cleanAdminPw = adminPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let adminStageName = cleanAdminPw.isEmpty ? "" : ".easycolab-management-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        if !cleanAdminPw.isEmpty, let pwBytes = cleanAdminPw.data(using: .ascii) {
+            try await uploadFileToColab(session: targetSession, data: pwBytes, remotePath: "content/\(adminStageName)")
+        }
+
         if let rcloneConf = await buildRcloneDriveConf(),
            let rcData = rcloneConf.data(using: .utf8) {
             try? await uploadFileToColab(session: targetSession, data: rcData, remotePath: "content/.easycolab_rclone.conf")
@@ -1069,8 +1223,12 @@ actor ColabNativeBridge {
 
         onLog(L("正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)...", "Configuring Google Drive persistence, multi-model engine & public tunnel (~40–90s)..."))
 
-        let bootCode = #"""
+        let adminStageLiteral = adminStageName.isEmpty ? "" : "/content/\(adminStageName)"
+        let bootCode = """
 import os, sys, time, re, shutil, subprocess
+
+ADMIN_STAGE = "\(adminStageLiteral)"
+""" + #"""
 
 rc_stage = "/content/.easycolab_rclone.conf"
 if os.path.exists(rc_stage):
@@ -1102,6 +1260,7 @@ if os.path.exists(os.path.expanduser("~/.config/rclone/rclone.conf")):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             for _ in range(10):
                 if os.path.ismount("/content/drive/MyDrive"):
@@ -1114,6 +1273,9 @@ if os.path.exists(os.path.expanduser("~/.config/rclone/rclone.conf")):
                         os.rmdir("/content/drive/MyDrive")
                 except Exception:
                     pass
+
+if ADMIN_STAGE and not shutil.which("nginx"):
+    subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq nginx-light >/dev/null 2>&1 || apt-get install -y -qq nginx >/dev/null 2>&1"], check=False)
 
 if not os.path.exists("/content/DiffSynth-Studio"):
     print("正在克隆 DiffSynth-Studio...", flush=True)
@@ -1132,14 +1294,36 @@ else:
 
 subprocess.run(["pkill", "-f", "python.*/content/app.py"], check=False)
 subprocess.run(["pkill", "-f", "llama-server"], check=False)
-time.sleep(1)
+subprocess.run(["pkill", "-f", "nginx.*easycolab-auth-"], check=False)
+time.sleep(1.5)
 
 log_path = "/content/easycolab_server.log"
 if os.path.exists(log_path):
     os.remove(log_path)
 
+launch_env = os.environ.copy()
+if ADMIN_STAGE and os.path.exists(ADMIN_STAGE):
+    try:
+        with open(ADMIN_STAGE, "r", encoding="ascii") as pf:
+            pw_val = pf.read().strip()
+        if pw_val:
+            launch_env["EASYCOLAB_ADMIN_PASSWORD"] = pw_val
+    finally:
+        try:
+            os.unlink(ADMIN_STAGE)
+        except OSError:
+            pass
+
 with open(log_path, "w") as out_f:
-    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", stdout=out_f, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "/content/app.py"],
+        cwd="/content",
+        env=launch_env,
+        stdin=subprocess.DEVNULL,
+        stdout=out_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
 
 url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.gradio\.live")
 found_url = None
@@ -1151,6 +1335,8 @@ for _ in range(90):
         if m:
             found_url = m.group(0)
             break
+    if proc.poll() is not None:
+        break
 
 if found_url:
     print("WAKE_URL:" + found_url, flush=True)
@@ -1171,7 +1357,10 @@ else:
             freshKernelSession.kernelId = nil
             freshKernelSession.sessionId = nil
             saveSessionRecord(freshKernelSession)
-            lines = try await executeCodeOnKernel(session: freshKernelSession, code: bootCode, timeout: 300) { line in
+            if !cleanAdminPw.isEmpty, let pwBytes = cleanAdminPw.data(using: .ascii) {
+                try? await uploadFileToColab(session: freshKernelSession, data: pwBytes, remotePath: "content/\(adminStageName)")
+            }
+            lines = try await executeCodeOnKernel(session: freshKernelSession, code: bootCode, timeout: 300, forceNewKernel: true) { line in
                 if !line.hasPrefix("WAKE_URL:") {
                     onLog(line.replacingOccurrences(of: "WAKE_LOG: ", with: ""))
                 }

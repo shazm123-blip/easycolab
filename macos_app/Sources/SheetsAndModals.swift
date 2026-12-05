@@ -1376,6 +1376,21 @@ struct HFModelDetailMacOverlayView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                 }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.orange)
+                    Text(L("无法加载模型详情，请检查网络或 HuggingFace Token 后重试。", "Unable to load model details. Check your network or HuggingFace token and try again."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button(L("返回模型列表", "Back to List")) {
+                        vm.showHFModelDetailOverlay = false
+                    }
+                    .controlSize(.regular)
+                }
+                .frame(maxWidth: .infinity, minHeight: 360)
             }
         }
     }

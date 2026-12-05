@@ -60,6 +60,11 @@ def nginx_config(directory):
     events {{ worker_connections 1024; }}
     http {{
         access_log off;
+        client_body_temp_path "{directory}/client_body_temp";
+        proxy_temp_path "{directory}/proxy_temp";
+        fastcgi_temp_path "{directory}/fastcgi_temp";
+        uwsgi_temp_path "{directory}/uwsgi_temp";
+        scgi_temp_path "{directory}/scgi_temp";
         map $http_upgrade $connection_upgrade {{ default upgrade; '' ''; }}
         client_max_body_size 0;
         proxy_http_version 1.1;
@@ -98,7 +103,7 @@ def authenticated_ingress(password):
                         if proxy.poll() is not None:
                             raise RuntimeError("Authenticated ingress failed to bind")
                         try:
-                            opener.open(f"http://127.0.0.1:{port}/").close()
+                            opener.open(f"http://127.0.0.1:{port}/", timeout=2).close()
                         except urllib.error.HTTPError as error:
                             if error.code == 401:
                                 break
@@ -116,3 +121,11 @@ def authenticated_ingress(password):
                 yield
             finally:
                 proxy.terminate()
+                try:
+                    proxy.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proxy.kill()
+                    try:
+                        proxy.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass

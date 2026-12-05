@@ -2,7 +2,10 @@ package app.easycolab.studio
 
 import android.content.Context
 import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -25,12 +28,18 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.roundToInt
 
 data class NativeAuthStatus(
@@ -70,7 +79,11 @@ private data class RuntimeSessionRecord(
     val sessionId: String? = null
 )
 
-class ColabBridgeException(message: String, val httpCode: Int = 0) : Exception(message)
+class ColabBridgeException(
+    message: String,
+    val httpCode: Int = 0,
+    val isAuthRevoked: Boolean = false
+) : Exception(message)
 
 class ColabNativeBridge private constructor(context: Context) {
 
@@ -117,6 +130,73 @@ class ColabNativeBridge private constructor(context: Context) {
     private val mutex = Mutex()
     private var pendingVerifier: String? = null
     private var pendingRedirectUri: String? = null
+    private var pendingOAuthState: String? = null
+    private val keystoreAlias = "easycolab_bridge_aes_gcm_v1"
+    private val encPrefix = "ECENC1:"
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = (ks.getEntry(keystoreAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            keystoreAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    internal fun encryptSecretString(plainText: String): String {
+        if (plainText.isEmpty()) return ""
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+            encPrefix + Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            plainText
+        }
+    }
+
+    internal fun decryptSecretString(stored: String): String {
+        if (stored.isEmpty() || !stored.startsWith(encPrefix)) return stored
+        return try {
+            val combined = Base64.decode(stored.removePrefix(encPrefix), Base64.DEFAULT)
+            if (combined.size <= 12) return ""
+            val iv = combined.copyOfRange(0, 12)
+            val ciphertext = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun writeSecureText(file: File, plainText: String) {
+        val payload = encryptSecretString(plainText)
+        val tmp = File(file.parentFile, "${file.name}.tmp.${UUID.randomUUID().toString().take(8)}")
+        tmp.writeText(payload, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            file.writeText(payload, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun readSecureText(file: File): String? {
+        if (!file.exists()) return null
+        val raw = file.readText(Charsets.UTF_8)
+        return decryptSecretString(raw)
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -130,7 +210,8 @@ class ColabNativeBridge private constructor(context: Context) {
     private fun loadActiveOAuthClient(): Pair<String, String> {
         if (customOAuthFile.exists()) {
             try {
-                val obj = JSONObject(customOAuthFile.readText())
+                val raw = readSecureText(customOAuthFile) ?: ""
+                val obj = JSONObject(raw)
                 val cid = obj.optString("client_id", "")
                 val sec = obj.optString("client_secret", "")
                 if (cid.isNotBlank() && sec.isNotBlank()) return cid to sec
@@ -154,7 +235,7 @@ class ColabNativeBridge private constructor(context: Context) {
             throw ColabBridgeException(L("JSON 中缺少 client_id 或 client_secret", "Missing client_id or client_secret in JSON"))
         }
         val saved = JSONObject().put("client_id", cid).put("client_secret", sec)
-        customOAuthFile.writeText(saved.toString())
+        writeSecureText(customOAuthFile, saved.toString())
         true
     }
 
@@ -167,13 +248,14 @@ class ColabNativeBridge private constructor(context: Context) {
             .put("clientSecret", creds.clientSecret)
             .put("scopes", JSONArray(creds.scopes))
             .put("email", creds.email)
-        credsFile.writeText(obj.toString())
+        writeSecureText(credsFile, obj.toString())
     }
 
     private fun loadCredentials(): StoredOAuthCredentials? {
         if (!credsFile.exists()) return null
         return try {
-            val obj = JSONObject(credsFile.readText())
+            val raw = readSecureText(credsFile) ?: return null
+            val obj = JSONObject(raw)
             StoredOAuthCredentials(
                 accessToken = obj.optString("accessToken", ""),
                 refreshToken = obj.optString("refreshToken", ""),
@@ -191,7 +273,8 @@ class ColabNativeBridge private constructor(context: Context) {
     private fun loadSessionRecord(): RuntimeSessionRecord? {
         if (!sessionFile.exists()) return null
         return try {
-            val obj = JSONObject(sessionFile.readText())
+            val raw = readSecureText(sessionFile) ?: return null
+            val obj = JSONObject(raw)
             RuntimeSessionRecord(
                 name = obj.optString("name", "easycolab"),
                 token = obj.optString("token", ""),
@@ -219,7 +302,7 @@ class ColabNativeBridge private constructor(context: Context) {
             .put("accelerator", rec.accelerator)
             .put("kernelId", rec.kernelId ?: JSONObject.NULL)
             .put("sessionId", rec.sessionId ?: JSONObject.NULL)
-        sessionFile.writeText(obj.toString())
+        writeSecureText(sessionFile, obj.toString())
     }
 
     suspend fun logout() = withContext(Dispatchers.IO) {
@@ -229,6 +312,7 @@ class ColabNativeBridge private constructor(context: Context) {
             pkceStateFile.delete()
             pendingVerifier = null
             pendingRedirectUri = null
+            pendingOAuthState = null
         }
     }
 
@@ -260,8 +344,14 @@ class ColabNativeBridge private constructor(context: Context) {
 
                 pendingVerifier = verifier
                 pendingRedirectUri = redirectUri
-                pkceStateFile.writeText(
-                    JSONObject().put("verifier", verifier).put("redirectUri", redirectUri).toString()
+                pendingOAuthState = stateStr
+                writeSecureText(
+                    pkceStateFile,
+                    JSONObject()
+                        .put("verifier", verifier)
+                        .put("redirectUri", redirectUri)
+                        .put("state", stateStr)
+                        .toString()
                 )
 
                 val urlBuilder = "https://accounts.google.com/o/oauth2/v2/auth".toHttpUrl().newBuilder()
@@ -294,6 +384,20 @@ class ColabNativeBridge private constructor(context: Context) {
                 return@withContext NativeAuthStatus(ok = false, loggedIn = false, email = "", error = "Empty code")
             }
 
+            var persistedVerifier: String? = null
+            var persistedRedirect: String? = null
+            var persistedState: String? = null
+            if (pkceStateFile.exists()) {
+                try {
+                    val rawSt = readSecureText(pkceStateFile) ?: ""
+                    val st = JSONObject(rawSt)
+                    persistedVerifier = st.optStringOrNull("verifier")
+                    persistedRedirect = st.optStringOrNull("redirectUri")
+                    persistedState = st.optStringOrNull("state")
+                } catch (_: Exception) {
+                }
+            }
+
             var code = trimmed
             if (trimmed.contains(":/") || trimmed.contains("code=") || trimmed.contains("error=")) {
                 try {
@@ -302,21 +406,20 @@ class ColabNativeBridge private constructor(context: Context) {
                     if (!oauthErr.isNullOrEmpty()) {
                         return@withContext NativeAuthStatus(ok = false, loggedIn = false, email = "", error = oauthErr)
                     }
+                    val expectedState = pendingOAuthState ?: persistedState.orEmpty()
+                    val callbackState = uri.getQueryParameter("state").orEmpty()
+                    if (expectedState.isNotEmpty() && callbackState != expectedState) {
+                        return@withContext NativeAuthStatus(
+                            ok = false,
+                            loggedIn = false,
+                            email = "",
+                            error = L("OAuth 状态校验失败（可能存在跨站伪造），请重新发起登录", "OAuth state mismatch; please restart sign-in")
+                        )
+                    }
                     val extracted = uri.getQueryParameter("code")
                     if (!extracted.isNullOrEmpty()) {
                         code = extracted
                     }
-                } catch (_: Exception) {
-                }
-            }
-
-            var persistedVerifier: String? = null
-            var persistedRedirect: String? = null
-            if (pkceStateFile.exists()) {
-                try {
-                    val st = JSONObject(pkceStateFile.readText())
-                    persistedVerifier = st.optStringOrNull("verifier")
-                    persistedRedirect = st.optStringOrNull("redirectUri")
                 } catch (_: Exception) {
                 }
             }
@@ -399,13 +502,19 @@ class ColabNativeBridge private constructor(context: Context) {
 
     private suspend fun validAccessToken(): StoredOAuthCredentials = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val creds = loadCredentials() ?: throw ColabBridgeException(L("尚未绑定 Google 账号", "Google account not bound"))
+            val creds = loadCredentials() ?: throw ColabBridgeException(
+                L("尚未绑定 Google 账号", "Google account not bound"),
+                isAuthRevoked = true
+            )
             val nowSec = System.currentTimeMillis() / 1000.0
             if (nowSec < creds.expiryTimestamp && creds.accessToken.isNotEmpty()) {
                 return@withLock creds
             }
             if (creds.refreshToken.isEmpty()) {
-                throw ColabBridgeException(L("登录凭证已过期，请重新绑定账号", "Session expired, please sign in again"))
+                throw ColabBridgeException(
+                    L("登录凭证已过期，请重新绑定账号", "Session expired, please sign in again"),
+                    isAuthRevoked = true
+                )
             }
 
             val form = FormBody.Builder()
@@ -419,12 +528,30 @@ class ColabNativeBridge private constructor(context: Context) {
                 .post(form)
                 .build()
             httpClient.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw ColabBridgeException(L("刷新 Google Token 失败", "Failed to refresh Google token"))
+                    val lower = rawBody.lowercase(Locale.US)
+                    if ((resp.code == 400 || resp.code == 401) && (
+                            lower.contains("invalid_grant") ||
+                            lower.contains("unauthorized_client") ||
+                            lower.contains("invalid_client")
+                        )
+                    ) {
+                        throw ColabBridgeException(
+                            L("Google 授权已失效，请重新绑定账号", "Google account not bound or revoked"),
+                            httpCode = resp.code,
+                            isAuthRevoked = true
+                        )
+                    }
+                    throw ColabBridgeException(L("刷新 Google Token 失败 (HTTP ${resp.code})", "Failed to refresh Google token (HTTP ${resp.code})"), resp.code)
                 }
-                val json = JSONObject(resp.body?.string().orEmpty())
+                val json = JSONObject(rawBody)
                 val newToken = json.optString("access_token", "")
                 if (newToken.isEmpty()) throw ColabBridgeException("Empty refreshed token")
+                val rotatedRefresh = json.optString("refresh_token", "")
+                if (rotatedRefresh.isNotEmpty()) {
+                    creds.refreshToken = rotatedRefresh
+                }
                 val expiresIn = json.optDouble("expires_in", 3500.0)
                 creds.accessToken = newToken
                 creds.expiryTimestamp = System.currentTimeMillis() / 1000.0 + expiresIn - 60.0
@@ -503,8 +630,10 @@ class ColabNativeBridge private constructor(context: Context) {
                 burnRateHourly = (rate * 100.0).roundToInt() / 100.0,
                 activeAssignments = count
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: ColabBridgeException) {
-            if (e.message?.contains("绑定") == true || e.message?.contains("bound") == true) {
+            if (e.isAuthRevoked) {
                 NativeAuthStatus(ok = true, loggedIn = false, email = "")
             } else {
                 NativeAuthStatus(ok = false, loggedIn = true, email = stored.email, error = e.message)
@@ -520,19 +649,24 @@ class ColabNativeBridge private constructor(context: Context) {
         return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
     }
 
-    private suspend fun unassignEndpoint(endpoint: String) {
-        if (endpoint.isEmpty()) return
-        try {
+    private suspend fun unassignEndpoint(endpoint: String): Boolean {
+        if (endpoint.isEmpty()) return true
+        return try {
             val getResp = colabTunnelRequest("/tun/m/unassign/$endpoint", method = "GET")
             val xsrf = getResp.optString("token", "")
-            if (xsrf.isNotEmpty()) {
-                colabTunnelRequest(
-                    "/tun/m/unassign/$endpoint",
-                    method = "POST",
-                    extraHeaders = mapOf("X-Goog-Colab-Token" to xsrf)
-                )
-            }
+            if (xsrf.isEmpty()) return false
+            colabTunnelRequest(
+                "/tun/m/unassign/$endpoint",
+                method = "POST",
+                extraHeaders = mapOf("X-Goog-Colab-Token" to xsrf)
+            )
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: ColabBridgeException) {
+            e.httpCode == 404
         } catch (_: Exception) {
+            false
         }
     }
 
@@ -541,6 +675,10 @@ class ColabNativeBridge private constructor(context: Context) {
             return@withContext NativeAuthStatus(ok = false, loggedIn = false, email = "", error = "Not logged in")
         }
         var stoppedCount = 0
+        var failedCount = 0
+        val attemptedEndpoints = mutableSetOf<String>()
+        var listErr: String? = null
+
         loadSessionRecord()?.let { rec ->
             try {
                 executeCodeOnKernel(
@@ -556,32 +694,57 @@ class ColabNativeBridge private constructor(context: Context) {
                     """.trimIndent(),
                     timeoutMs = 15_000L
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
             }
-            unassignEndpoint(rec.endpoint)
-            saveSessionRecord(null)
-            stoppedCount += 1
+            attemptedEndpoints.add(rec.endpoint)
+            if (unassignEndpoint(rec.endpoint)) {
+                saveSessionRecord(null)
+                stoppedCount += 1
+            } else {
+                failedCount += 1
+            }
         }
 
         try {
             for (item in listAssignments()) {
                 val ep = item.optString("endpoint", "")
-                if (ep.isNotEmpty()) {
-                    unassignEndpoint(ep)
-                    stoppedCount += 1
+                if (ep.isNotEmpty() && attemptedEndpoints.add(ep)) {
+                    if (unassignEndpoint(ep)) {
+                        stoppedCount += 1
+                    } else {
+                        failedCount += 1
+                    }
                 }
             }
-        } catch (_: Exception) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            listErr = e.message ?: "Failed to query active assignments"
         }
 
         val st = fetchAuthStatus()
-        val rate = st.burnRateHourly ?: 0.0
-        st.copy(
-            message = L(
-                "已彻底释放全部云端实例 ($stoppedCount 台)！当前计费速率: ${String.format(Locale.US, "%.2f", rate)} CU/h",
-                "Terminated all cloud instances ($stoppedCount). Current burn rate: ${String.format(Locale.US, "%.2f", rate)} CU/h"
+        val fullyConfirmed = (failedCount == 0 && listErr == null && st.ok && st.activeAssignments == 0)
+        if (fullyConfirmed) {
+            val rate = st.burnRateHourly ?: 0.0
+            st.copy(
+                message = L(
+                    "已彻底释放全部云端实例 ($stoppedCount 台)！当前计费速率: ${String.format(Locale.US, "%.2f", rate)} CU/h",
+                    "Terminated all cloud instances ($stoppedCount). Current burn rate: ${String.format(Locale.US, "%.2f", rate)} CU/h"
+                )
             )
-        )
+        } else {
+            val detail = listErr ?: st.error ?: if (failedCount > 0) "Failed to unassign $failedCount instance(s)" else "Active instances remaining: ${st.activeAssignments}"
+            st.copy(
+                ok = false,
+                error = detail,
+                message = L(
+                    "未能确认所有云端实例已释放（已停止 $stoppedCount 台，剩余 ${st.activeAssignments} 台）：$detail。请检查网络并重试，或前往 Colab 网页确认停机。",
+                    "Could not confirm all cloud instances terminated (stopped $stoppedCount, remaining ${st.activeAssignments}): $detail. Retry or check Colab web UI."
+                )
+            )
+        }
     }
 
     private fun webSafeNotebookHash(): String {
@@ -704,7 +867,13 @@ class ColabNativeBridge private constructor(context: Context) {
         }
 
     private suspend fun buildRcloneDriveConf(): String? {
-        val creds = try { validAccessToken() } catch (_: Exception) { return null }
+        val creds = try {
+            validAccessToken()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return null
+        }
         if (creds.refreshToken.isEmpty() || creds.clientId.startsWith("764086051850-")) return null
         val driveScope = when {
             creds.scopes.any { it.endsWith("/drive") } -> "drive"
@@ -712,10 +881,12 @@ class ColabNativeBridge private constructor(context: Context) {
             else -> ""
         }
         if (driveScope.isEmpty()) return null
+        val expiryIso = Instant.ofEpochSecond(creds.expiryTimestamp.toLong()).toString()
         val tokJson = JSONObject()
             .put("access_token", creds.accessToken)
             .put("token_type", "Bearer")
             .put("refresh_token", creds.refreshToken)
+            .put("expiry", expiryIso)
             .toString()
         return listOf(
             "[easycolab_gdrive]",
@@ -728,7 +899,11 @@ class ColabNativeBridge private constructor(context: Context) {
         ).joinToString("\n")
     }
 
-    private suspend fun resolveOrStartKernelId(session: RuntimeSessionRecord, cleanExtra: Boolean = false): String =
+    private suspend fun resolveOrStartKernelId(
+        session: RuntimeSessionRecord,
+        cleanExtra: Boolean = false,
+        forceNew: Boolean = false
+    ): String =
         withContext(Dispatchers.IO) {
             val base = session.url.trimEnd('/')
             val kernelsUrl = "$base/api/kernels".toHttpUrl().newBuilder()
@@ -736,45 +911,47 @@ class ColabNativeBridge private constructor(context: Context) {
                 .addQueryParameter("colab-runtime-proxy-token", session.token)
                 .build()
 
-            try {
-                val listReq = Request.Builder()
-                    .url(kernelsUrl)
-                    .header("Accept", "application/json")
-                    .header("X-Colab-Client-Agent", "colab-cli")
-                    .header("X-Colab-Runtime-Proxy-Token", session.token)
-                    .header("Authorization", "Bearer ${session.token}")
-                    .build()
-                httpClient.newCall(listReq).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val arr = JSONArray(resp.body?.string().orEmpty())
-                        val ids = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optStringOrNull("id") }
-                        if (ids.isNotEmpty()) {
-                            val primary = if (session.kernelId != null && ids.contains(session.kernelId)) session.kernelId else ids.first()
-                            if (cleanExtra) {
-                                for (extra in ids) {
-                                    if (extra != primary) {
-                                        val delUrl = "$base/api/kernels/$extra".toHttpUrl().newBuilder()
-                                            .addQueryParameter("authuser", "0")
-                                            .addQueryParameter("colab-runtime-proxy-token", session.token)
-                                            .build()
-                                        try {
-                                            httpClient.newCall(
-                                                Request.Builder().url(delUrl).delete()
-                                                    .header("X-Colab-Client-Agent", "colab-cli")
-                                                    .header("X-Colab-Runtime-Proxy-Token", session.token)
-                                                    .header("Authorization", "Bearer ${session.token}")
-                                                    .build()
-                                            ).execute().close()
-                                        } catch (_: Exception) {
+            if (!forceNew) {
+                try {
+                    val listReq = Request.Builder()
+                        .url(kernelsUrl)
+                        .header("Accept", "application/json")
+                        .header("X-Colab-Client-Agent", "colab-cli")
+                        .header("X-Colab-Runtime-Proxy-Token", session.token)
+                        .header("Authorization", "Bearer ${session.token}")
+                        .build()
+                    httpClient.newCall(listReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val arr = JSONArray(resp.body?.string().orEmpty())
+                            val ids = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optStringOrNull("id") }
+                            if (ids.isNotEmpty()) {
+                                val primary = if (session.kernelId != null && ids.contains(session.kernelId)) session.kernelId else ids.first()
+                                if (cleanExtra) {
+                                    for (extra in ids) {
+                                        if (extra != primary) {
+                                            val delUrl = "$base/api/kernels/$extra".toHttpUrl().newBuilder()
+                                                .addQueryParameter("authuser", "0")
+                                                .addQueryParameter("colab-runtime-proxy-token", session.token)
+                                                .build()
+                                            try {
+                                                httpClient.newCall(
+                                                    Request.Builder().url(delUrl).delete()
+                                                        .header("X-Colab-Client-Agent", "colab-cli")
+                                                        .header("X-Colab-Runtime-Proxy-Token", session.token)
+                                                        .header("Authorization", "Bearer ${session.token}")
+                                                        .build()
+                                                ).execute().close()
+                                            } catch (_: Exception) {
+                                            }
                                         }
                                     }
                                 }
+                                return@withContext primary
                             }
-                            return@withContext primary
                         }
                     }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
             }
 
             val startReq = Request.Builder()
@@ -817,9 +994,10 @@ class ColabNativeBridge private constructor(context: Context) {
         session: RuntimeSessionRecord,
         code: String,
         timeoutMs: Long,
+        forceNewKernel: Boolean = false,
         onStdoutLine: ((String) -> Unit)? = null
     ): List<String> = withContext(Dispatchers.IO) {
-        val kernelId = resolveOrStartKernelId(session, cleanExtra = true)
+        val kernelId = resolveOrStartKernelId(session, cleanExtra = !forceNewKernel, forceNew = forceNewKernel)
         val sessionId = session.sessionId ?: UUID.randomUUID().toString().lowercase(Locale.US)
         val updated = session.copy(kernelId = kernelId, sessionId = sessionId)
         saveSessionRecord(updated)
@@ -866,6 +1044,8 @@ class ColabNativeBridge private constructor(context: Context) {
 
         val collected = mutableListOf<String>()
         val doneDeferred = CompletableDeferred<Unit>()
+        @Volatile var sawExecuteReply = false
+        val graceScheduler = Executors.newSingleThreadScheduledExecutor()
 
         val ws = httpClient.newWebSocket(wsReq, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -902,8 +1082,22 @@ class ColabNativeBridge private constructor(context: Context) {
                         onStdoutLine?.invoke(errLine)
                         doneDeferred.complete(Unit)
                     }
+                    "status" -> {
+                        if (content.optString("execution_state", "") == "idle" && sawExecuteReply) {
+                            doneDeferred.complete(Unit)
+                        }
+                    }
                     "execute_reply" -> {
-                        doneDeferred.complete(Unit)
+                        sawExecuteReply = true
+                        // Allow buffered iopub `stream` / `status: idle` frames to arrive before closing.
+                        try {
+                            graceScheduler.schedule(
+                                { if (!doneDeferred.isCompleted) doneDeferred.complete(Unit) },
+                                2500L,
+                                TimeUnit.MILLISECONDS
+                            )
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             }
@@ -934,6 +1128,7 @@ class ColabNativeBridge private constructor(context: Context) {
                 doneDeferred.await()
             }
         } finally {
+            graceScheduler.shutdownNow()
             ws.close(1000, null)
         }
         synchronized(collected) { collected.toList() }
@@ -942,6 +1137,8 @@ class ColabNativeBridge private constructor(context: Context) {
     suspend fun wakeAndDeploy(
         gpuType: String,
         appPyBytes: ByteArray,
+        runtimeAuthPyBytes: ByteArray? = null,
+        adminPassword: String = "",
         onLog: (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         validAccessToken()
@@ -1009,6 +1206,31 @@ class ColabNativeBridge private constructor(context: Context) {
         }
         if (lastErr != null) throw lastErr
 
+        if (runtimeAuthPyBytes != null && runtimeAuthPyBytes.isNotEmpty()) {
+            var authErr: Exception? = null
+            for (attempt in 0 until 3) {
+                try {
+                    uploadFileToColab(targetSession, runtimeAuthPyBytes, "content/runtime_auth.py")
+                    authErr = null
+                    break
+                } catch (e: Exception) {
+                    authErr = e
+                    if (attempt < 2) delay(1500)
+                }
+            }
+            if (authErr != null) throw authErr
+        }
+
+        val cleanAdminPw = adminPassword.trim()
+        val adminStageName = if (cleanAdminPw.isNotEmpty()) {
+            ".easycolab-management-${UUID.randomUUID().toString().replace("-", "")}"
+        } else {
+            ""
+        }
+        if (cleanAdminPw.isNotEmpty()) {
+            uploadFileToColab(targetSession, cleanAdminPw.toByteArray(Charsets.US_ASCII), "content/$adminStageName")
+        }
+
         buildRcloneDriveConf()?.let { conf ->
             try {
                 uploadFileToColab(targetSession, conf.toByteArray(Charsets.UTF_8), "content/.easycolab_rclone.conf")
@@ -1018,8 +1240,11 @@ class ColabNativeBridge private constructor(context: Context) {
 
         onLog(L("正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)...", "Configuring Google Drive persistence, multi-model engine & public tunnel (~40–90s)..."))
 
+        val adminStageLiteral = if (adminStageName.isNotEmpty()) "/content/$adminStageName" else ""
         val bootCode = """
 import os, sys, time, re, shutil, subprocess
+
+ADMIN_STAGE = "$adminStageLiteral"
 
 rc_stage = "/content/.easycolab_rclone.conf"
 if os.path.exists(rc_stage):
@@ -1051,6 +1276,7 @@ if os.path.exists(os.path.expanduser("~/.config/rclone/rclone.conf")):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             for _ in range(10):
                 if os.path.ismount("/content/drive/MyDrive"):
@@ -1063,6 +1289,9 @@ if os.path.exists(os.path.expanduser("~/.config/rclone/rclone.conf")):
                         os.rmdir("/content/drive/MyDrive")
                 except Exception:
                     pass
+
+if ADMIN_STAGE and not shutil.which("nginx"):
+    subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq nginx-light >/dev/null 2>&1 || apt-get install -y -qq nginx >/dev/null 2>&1"], check=False)
 
 if not os.path.exists("/content/DiffSynth-Studio"):
     print("正在克隆 DiffSynth-Studio...", flush=True)
@@ -1081,14 +1310,36 @@ else:
 
 subprocess.run(["pkill", "-f", "python.*/content/app.py"], check=False)
 subprocess.run(["pkill", "-f", "llama-server"], check=False)
-time.sleep(1)
+subprocess.run(["pkill", "-f", "nginx.*easycolab-auth-"], check=False)
+time.sleep(1.5)
 
 log_path = "/content/easycolab_server.log"
 if os.path.exists(log_path):
     os.remove(log_path)
 
+launch_env = os.environ.copy()
+if ADMIN_STAGE and os.path.exists(ADMIN_STAGE):
+    try:
+        with open(ADMIN_STAGE, "r", encoding="ascii") as pf:
+            pw_val = pf.read().strip()
+        if pw_val:
+            launch_env["EASYCOLAB_ADMIN_PASSWORD"] = pw_val
+    finally:
+        try:
+            os.unlink(ADMIN_STAGE)
+        except OSError:
+            pass
+
 with open(log_path, "w") as out_f:
-    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", stdout=out_f, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "/content/app.py"],
+        cwd="/content",
+        env=launch_env,
+        stdin=subprocess.DEVNULL,
+        stdout=out_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
 
 url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.gradio\.live")
 found_url = None
@@ -1100,6 +1351,8 @@ for _ in range(90):
         if m:
             found_url = m.group(0)
             break
+    if proc.poll() is not None:
+        break
 
 if found_url:
     print("WAKE_URL:" + found_url, flush=True)
@@ -1112,10 +1365,18 @@ else:
             executeCodeOnKernel(targetSession, bootCode, timeoutMs = 300_000L) { line ->
                 if (!line.startsWith("WAKE_URL:")) onLog(line.removePrefix("WAKE_LOG: "))
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {
             val fresh = targetSession.copy(kernelId = null, sessionId = null)
             saveSessionRecord(fresh)
-            executeCodeOnKernel(fresh, bootCode, timeoutMs = 300_000L) { line ->
+            if (cleanAdminPw.isNotEmpty()) {
+                try {
+                    uploadFileToColab(fresh, cleanAdminPw.toByteArray(Charsets.US_ASCII), "content/$adminStageName")
+                } catch (_: Exception) {
+                }
+            }
+            executeCodeOnKernel(fresh, bootCode, timeoutMs = 300_000L, forceNewKernel = true) { line ->
                 if (!line.startsWith("WAKE_URL:")) onLog(line.removePrefix("WAKE_LOG: "))
             }
         }
@@ -1147,6 +1408,8 @@ else:
                             method = "GET",
                             extraHeaders = mapOf("X-Colab-Tunnel" to "Google")
                         )
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (_: Exception) {
                     }
                     val prev = loadSessionRecord()
@@ -1158,10 +1421,14 @@ else:
                             "import pathlib; pathlib.Path('/tmp/.easycolab_proxy_hb').touch(); _easycolab_hb = 1",
                             timeoutMs = 12_000L
                         )
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (_: Exception) {
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
         }
         fetchAuthStatus()

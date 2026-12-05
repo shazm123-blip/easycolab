@@ -5,7 +5,9 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE,
+};
 use reqwest::{multipart, Client, Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -216,7 +218,32 @@ impl ColabClient {
         timeout: Duration,
     ) -> Result<(StatusCode, Value, String), ColabApiError> {
         let token = self.bearer_token().await?;
-        let base = COLAB_DOMAIN.trim_end_matches('/');
+        self.colab_tunnel_request_to_base(
+            COLAB_DOMAIN,
+            &token,
+            method,
+            path,
+            query,
+            extra_headers,
+            multipart_file_id,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn colab_tunnel_request_to_base(
+        &self,
+        base_url: &str,
+        token: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        multipart_file_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Value, String), ColabApiError> {
+        let base = base_url.trim_end_matches('/');
         let mut url = url::Url::parse(&format!("{base}{path}"))
             .map_err(|e| ColabApiError::Other(e.to_string()))?;
         {
@@ -261,7 +288,9 @@ impl ColabClient {
             let form = multipart::Form::new().text("file_id", fid.to_string());
             req = req.multipart(form);
         } else if method == Method::POST {
-            req = req.body(Vec::<u8>::new());
+            // hyper's HTTP/1.1 client skips setting Content-Length when Body::is_end_stream() is
+            // true (empty Vec/Bytes), which causes Google's frontend to reject POST with HTTP 411.
+            req = req.header(CONTENT_LENGTH, "0").body(Vec::<u8>::new());
         }
 
         let resp = req
@@ -1031,5 +1060,77 @@ mod tests {
         assert_eq!(candidate_shapes_for_accel("L4"), vec![None]);
         assert_eq!(candidate_shapes_for_accel("G4"), vec![None, Some("hm")]);
         assert_eq!(candidate_shapes_for_accel("A100"), vec![Some("hm"), None]);
+    }
+
+    #[tokio::test]
+    async fn test_empty_post_sends_content_length_zero() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_raw = String::from_utf8_lossy(&buf).to_string();
+            let has_content_length_zero = req_raw
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-length: 0"));
+            let resp = if has_content_length_zero {
+                let body = ")]}'\n{\"endpoint\":\"m-s-test\"}";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                let body = "POST requests require a Content-length header.";
+                format!(
+                    "HTTP/1.1 411 Length Required\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            req_raw
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let client = ColabClient::new(http, BridgePaths::resolve());
+        let (status, json, _) = client
+            .colab_tunnel_request_to_base(
+                &format!("http://{addr}"),
+                "test-bearer-token",
+                Method::POST,
+                "/tun/m/assign",
+                &[("variant", "GPU"), ("accelerator", "T4")],
+                &[("X-Goog-Colab-Token", "xsrf-token")],
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("empty POST must include Content-Length: 0 and succeed");
+
+        let captured = server.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["endpoint"], "m-s-test");
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-length: 0")),
+            "expected Content-Length: 0 header in raw HTTP request:\n{captured}"
+        );
     }
 }

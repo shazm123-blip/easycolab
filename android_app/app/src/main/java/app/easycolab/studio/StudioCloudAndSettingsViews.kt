@@ -914,6 +914,20 @@ fun CloudGpuTabScreen(vm: StudioViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    OutlinedTextField(
+                        value = vm.adminPassword,
+                        onValueChange = { vm.updateAdminPassword(it) },
+                        placeholder = {
+                            Text(
+                                L("管理密码（本机唤醒自动生成，连接桌面端实例时填入）", "Management password (auto on wake; paste for desktop VMs)"),
+                                maxLines = 1
+                            )
+                        },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)

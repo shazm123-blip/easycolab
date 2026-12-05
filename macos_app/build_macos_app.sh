@@ -16,19 +16,38 @@ CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
+rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
-# 0. 编译原生 Rust Bridge (easycolab-bridge) 并内置到 Contents/MacOS（无 Python venv 依赖）
+# 0. 编译原生 Rust Bridge (easycolab-bridge) 并内置到 Contents/MacOS（支持 Universal arm64 + x86_64）
 RUST_BRIDGE_MANIFEST="${PROJECT_ROOT}/rust/easycolab-bridge/Cargo.toml"
 if command -v cargo >/dev/null 2>&1 && [ -f "${RUST_BRIDGE_MANIFEST}" ]; then
     echo "Building native Rust easycolab-bridge..."
-    if ! cargo build --release --offline --manifest-path "${RUST_BRIDGE_MANIFEST}"; then
-        cargo build --release --manifest-path "${RUST_BRIDGE_MANIFEST}"
-    fi
-    RUST_BRIDGE_BIN="${PROJECT_ROOT}/rust/easycolab-bridge/target/release/easycolab-bridge"
-    if [ -f "${RUST_BRIDGE_BIN}" ]; then
-        cp -f "${RUST_BRIDGE_BIN}" "${MACOS_DIR}/easycolab-bridge"
+    RUST_ARM64="${PROJECT_ROOT}/rust/easycolab-bridge/target/aarch64-apple-darwin/release/easycolab-bridge"
+    RUST_X86="${PROJECT_ROOT}/rust/easycolab-bridge/target/x86_64-apple-darwin/release/easycolab-bridge"
+    build_rust_target() {
+        local target="$1"
+        cargo build --release --offline --target "${target}" --manifest-path "${RUST_BRIDGE_MANIFEST}" 2>/dev/null \
+            || cargo build --release --target "${target}" --manifest-path "${RUST_BRIDGE_MANIFEST}" 2>/dev/null
+    }
+    ARM_OK=0
+    X86_OK=0
+    if build_rust_target "aarch64-apple-darwin" && [ -f "${RUST_ARM64}" ]; then ARM_OK=1; fi
+    if build_rust_target "x86_64-apple-darwin" && [ -f "${RUST_X86}" ]; then X86_OK=1; fi
+    if [ "${ARM_OK}" -eq 1 ] && [ "${X86_OK}" -eq 1 ]; then
+        lipo -create -output "${MACOS_DIR}/easycolab-bridge" "${RUST_ARM64}" "${RUST_X86}"
         chmod +x "${MACOS_DIR}/easycolab-bridge"
+        echo "✅ Built Universal Rust easycolab-bridge (arm64 + x86_64)"
+    else
+        echo "⚠️ Cross-target Rust stdlib missing; falling back to host-arch build (install both aarch64-apple-darwin and x86_64-apple-darwin for Universal)."
+        if ! cargo build --release --offline --manifest-path "${RUST_BRIDGE_MANIFEST}"; then
+            cargo build --release --manifest-path "${RUST_BRIDGE_MANIFEST}"
+        fi
+        RUST_BRIDGE_BIN="${PROJECT_ROOT}/rust/easycolab-bridge/target/release/easycolab-bridge"
+        if [ -f "${RUST_BRIDGE_BIN}" ]; then
+            cp -f "${RUST_BRIDGE_BIN}" "${MACOS_DIR}/easycolab-bridge"
+            chmod +x "${MACOS_DIR}/easycolab-bridge"
+        fi
     fi
 fi
 
@@ -69,7 +88,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <true/>
     <key>NSAppTransportSecurity</key>
     <dict>
-        <key>NSAllowsArbitraryLoads</key>
+        <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
 </dict>
@@ -77,11 +96,12 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 EOF
 
 # 2. 生成 EasyColab 应用图标 (AppIcon.icns)
-ICONSET_DIR="/tmp/EasyColabIcon.iconset"
-rm -rf "${ICONSET_DIR}"
+ICON_TMP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/EasyColabIcon.XXXXXX")"
+ICONSET_DIR="${ICON_TMP_BASE}/EasyColabIcon.iconset"
+trap 'rm -rf "${ICON_TMP_BASE}"' EXIT
 mkdir -p "${ICONSET_DIR}"
 
-swift - << 'SWIFT_ICON'
+ICONSET_DIR="${ICONSET_DIR}" swift - << 'SWIFT_ICON'
 import AppKit
 
 func drawIcon(_ size: Int, _ path: String) {
@@ -133,14 +153,15 @@ func drawIcon(_ size: Int, _ path: String) {
     NSGraphicsContext.restoreGraphicsState()
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
 }
+let iconsetDir = ProcessInfo.processInfo.environment["ICONSET_DIR"] ?? "/tmp/EasyColabIcon.iconset"
 for size in [16, 32, 128, 256, 512] {
-    drawIcon(size, "/tmp/EasyColabIcon.iconset/icon_\(size)x\(size).png")
-    drawIcon(size * 2, "/tmp/EasyColabIcon.iconset/icon_\(size)x\(size)@2x.png")
+    drawIcon(size, "\(iconsetDir)/icon_\(size)x\(size).png")
+    drawIcon(size * 2, "\(iconsetDir)/icon_\(size)x\(size)@2x.png")
 }
 SWIFT_ICON
 
 iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
-rm -rf "${ICONSET_DIR}"
+rm -rf "${ICON_TMP_BASE}"
 
 # 3. 编译原生 SwiftUI macOS 通用可执行程序 (兼容 macOS 13.0+ Ventura/Sonoma/Sequoia/Tahoe/27 及 Apple Silicon + Intel)
 echo "Compiling SwiftUI native macOS Universal app (${APP_NAME} v${APP_VERSION}, target macOS 13.0+)..."
@@ -176,9 +197,12 @@ else
     echo "✅ Built arm64 Binary (minos 13.0)"
 fi
 
-# 4. 本地签名并打包 EasyColab-macOS.zip 发行压缩包
+# 4. 本地签名并打包 EasyColab-macOS.zip 发行压缩包（先签内嵌可执行文件，再签外层 .app）
 xattr -cr "${BUNDLE_DIR}" 2>/dev/null || true
-codesign --force --deep --sign - "${BUNDLE_DIR}"
+if [ -f "${MACOS_DIR}/easycolab-bridge" ]; then
+    codesign --force --sign - "${MACOS_DIR}/easycolab-bridge"
+fi
+codesign --force --sign - "${BUNDLE_DIR}"
 touch "${BUNDLE_DIR}"
 
 ZIP_PATH="${PROJECT_ROOT}/EasyColab-macOS.zip"

@@ -68,12 +68,15 @@ class StudioViewModel: ObservableObject {
             let normNew = Self.normalizeServerURL(colabServerURL)
             if normOld != normNew {
                 let savedForNew = Self.savedAdminPassword(for: colabServerURL)
-                if normOld.isEmpty && !adminPassword.isEmpty && savedForNew.isEmpty && !normNew.isEmpty {
-                    var passwords = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
-                    passwords[normNew] = adminPassword
-                    UserDefaults.standard.set(passwords, forKey: "adminPasswordsByURL")
-                } else {
+                if !savedForNew.isEmpty {
                     adminPassword = savedForNew
+                } else if !adminPassword.isEmpty && !normNew.isEmpty {
+                    let oldHost = URL(string: normOld)?.host?.lowercased() ?? ""
+                    let newHost = URL(string: normNew)?.host?.lowercased() ?? ""
+                    let switchedBetweenSavedHosts = !oldHost.isEmpty && !newHost.isEmpty && oldHost != newHost && !Self.savedAdminPassword(for: normOld).isEmpty
+                    if switchedBetweenSavedHosts {
+                        adminPassword = ""
+                    }
                 }
                 remoteApiKeySynced = false
                 remoteIdleSynced = false
@@ -159,6 +162,7 @@ class StudioViewModel: ObservableObject {
     @Published var isMountingDrive: Bool = false {
         didSet { syncMacOSRuntimeActivityAssertion() }
     }
+    var isLaunchingComfyProxy: Bool = false
 
     // 远端 GPU 与多模型驻留状态
     @Published var isConnected: Bool = false {
@@ -600,6 +604,7 @@ class StudioViewModel: ObservableObject {
         loadedModelIds = []
         loadedModelsDetail = []
         isGenerating = false
+        activeGenerationToken = UUID()
         isLoadingModel = false
         isDownloadingWeights = false
         isUnloadingModel = false
@@ -611,6 +616,9 @@ class StudioViewModel: ObservableObject {
         comfyPublicURL = ""
         comfyQueueRunning = 0
         comfyQueuePending = 0
+        idleRemainingSeconds = idleTimeoutMinutes > 0 ? idleTimeoutMinutes * 60 : 0
+        isAutoReleasingIdleRuntime = false
+        uptimeSeconds = 0
         progressValue = 0.0
         modelTaskProgress = 0.0
         vramUsedGB = 0.0
@@ -731,7 +739,8 @@ class StudioViewModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
+                self?.stopComfyLocalProxy()
                 self?.stopActiveWakeProcess()
                 self?.stopKeepaliveDaemon()
             }
@@ -1257,6 +1266,7 @@ class StudioViewModel: ObservableObject {
     }
 
     func startGeneration() async {
+        guard !isGenerating else { return }
         let promptTrimmed = visualPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !promptTrimmed.isEmpty else {
             statusMessage = activeModelSpec.modality == .llmVLM
@@ -1287,8 +1297,14 @@ class StudioViewModel: ObservableObject {
             return
         }
 
+        let myToken = UUID()
+        activeGenerationToken = myToken
+        isGenerating = true
+
         await checkColabStatus(silent: true)
+        guard activeGenerationToken == myToken else { return }
         guard isConnected else {
+            isGenerating = false
             statusMessage = L(
                 "尚未连接 Colab 服务端，请先唤醒或连接现有实例。",
                 "Not connected to Colab server. Please wake & deploy or connect to an active runtime first."
@@ -1296,6 +1312,7 @@ class StudioViewModel: ObservableObject {
             return
         }
         guard isSelectedModelLoadedInVRAM else {
+            isGenerating = false
             if !allDownloaded {
                 statusMessage = L(
                     "请先在左侧点击「下载权重」，再点击「加载到显存」装载 \(activeModelSpec.name)。",
@@ -1311,11 +1328,11 @@ class StudioViewModel: ObservableObject {
         }
 
         let base = normalizedBaseURL
-        guard let submitURL = URL(string: "\(base)/minimax_api/generate") else { return }
+        guard let submitURL = URL(string: "\(base)/minimax_api/generate") else {
+            isGenerating = false
+            return
+        }
 
-        let myToken = UUID()
-        activeGenerationToken = myToken
-        isGenerating = true
         progressValue = 0.0
         currentJobElapsed = 0.0
         stripConsoleProgressBars()
@@ -1415,10 +1432,14 @@ class StudioViewModel: ObservableObject {
             stopLiveGenerationTimer()
             isGenerating = false
             progressValue = 0.0
-            statusMessage = L(
+            let errText = L(
                 "提交任务失败: \(error.localizedDescription)",
                 "Failed to submit job: \(error.localizedDescription)"
             )
+            statusMessage = errText
+            if let idx = assistantRowIndex, idx < chatHistory.count {
+                chatHistory[idx].content = errText
+            }
         }
     }
 
@@ -1597,7 +1618,16 @@ class StudioViewModel: ObservableObject {
         do {
             let (tempURL, response) = try await adminSession.download(for: adminRequest(remoteURL))
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let destURL = localSaveDir.appendingPathComponent(filename)
+            let cleanName = (filename.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty, cleanName != ".", cleanName != ".." else {
+                throw URLError(.badURL)
+            }
+            let baseDirURL = localSaveDir.standardizedFileURL
+            let destURL = baseDirURL.appendingPathComponent(cleanName).standardizedFileURL
+            guard destURL.path.hasPrefix(baseDirURL.path + "/") else {
+                throw URLError(.noPermissionsToReadFile)
+            }
             if FileManager.default.fileExists(atPath: destURL.path) {
                 try FileManager.default.removeItem(at: destURL)
             }
@@ -1646,59 +1676,40 @@ class StudioViewModel: ObservableObject {
             _ = try? await adminSession.data(for: req)
         }
 
+        var finalStatusMsg = ""
         if cliLoggedIn {
             let out = await runBridgeCommand(["stop_all"])
             if let data = out.data(using: .utf8),
                let decoded = try? JSONDecoder().decode(BridgeAuthStatusResponse.self, from: data) {
                 officialCUBalance = decoded.paid_balance ?? officialCUBalance
-                officialBurnRate = decoded.burn_rate_hourly ?? 0.0
-                activeVMCount = decoded.active_assignments ?? 0
-                statusMessage = decoded.message ?? L(
-                    "已彻底释放全部云端实例，计费速率归零。",
-                    "All cloud Colab instances terminated. Billing rate is now 0 CU/h."
+                if decoded.ok == true {
+                    if let rate = decoded.burn_rate_hourly { officialBurnRate = rate }
+                    if let cnt = decoded.active_assignments { activeVMCount = cnt }
+                    finalStatusMsg = decoded.message ?? L(
+                        "已彻底释放全部云端实例，计费速率归零。",
+                        "All cloud Colab instances terminated. Billing rate is now 0 CU/h."
+                    )
+                } else {
+                    finalStatusMsg = L(
+                        "释放云端实例失败，请确认 Colab 控制台实例状态：\(decoded.error ?? "unknown")",
+                        "Failed to release cloud instances; verify Colab runtime status: \(decoded.error ?? "unknown")"
+                    )
+                }
+            } else {
+                finalStatusMsg = L(
+                    "释放云端实例命令未返回确认，请刷新余额确认是否仍在计费。",
+                    "Release command did not confirm termination; refresh balance to verify billing."
                 )
             }
         } else {
-            statusMessage = L(
+            finalStatusMsg = L(
                 "已发送释放指令，Colab 实例已停止计费。",
                 "Release command sent. Colab runtime billing stopped."
             )
         }
 
-        stopKeepaliveDaemon()
-        stopComfyLocalProxy()
-        stopLiveGenerationTimer()
-        isConnected = false
-        modelLoaded = false
-        loadedModelId = nil
-        loadedModelIds = []
-        loadedModelsDetail = []
-        loadedContextLengthTokens = 0
-        ramTotalGB = 0.0
-        ramUsedGB = 0.0
-        ramFreeGB = 0.0
-        diskTotalGB = 0.0
-        diskUsedGB = 0.0
-        diskFreeGB = 0.0
-        shmTotalGB = 0.0
-        shmUsedGB = 0.0
-        shmFreeGB = 0.0
-        driveTotalGB = 0.0
-        driveUsedGB = 0.0
-        driveFreeGB = 0.0
-        vramHistoryPct = []
-        ramHistoryPct = []
-        diskHistoryPct = []
-        lastTelemetrySampleDate = .distantPast
-        remoteContextSynced = false
-        remoteIdleSynced = false
-        remoteApiKeySynced = false
-        lastIdleSyncAttemptAt = .distantPast
-        lastContextSyncAttemptAt = .distantPast
-        uptimeSeconds = 0
-        cuBurnRatePerHour = 0.0
-        isAutoReleasingIdleRuntime = false
-        syncMacOSRuntimeActivityAssertion()
+        resetStaleRemoteRuntimeState(reason: "")
+        statusMessage = finalStatusMsg
     }
 
     func encodeImageToBase64(_ image: NSImage) -> String? {

@@ -153,13 +153,33 @@ def _load_client_config() -> dict:
     return json.loads(res.read_text(encoding="utf-8"))
 
 
+def _write_private_atomic(path: str, content: str) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        if os.name != "nt":
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+        else:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+        os.replace(tmp_path, path)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        raise
+
+
 def _save_token_file(creds: Credentials, token_path: str = TOKEN_CONFIG_PATH) -> None:
-    """持久化 OAuth 凭据至本地私有配置文件，避免 colab-cli 0.8+ 迁移删除 token.json 导致状态丢失。"""
-    os.makedirs(os.path.dirname(token_path), mode=0o700, exist_ok=True)
-    with open(token_path, "w", encoding="utf-8") as f:
-        f.write(creds.to_json())
-    with contextlib.suppress(OSError):
-        os.chmod(token_path, 0o600)
+    """持久化 OAuth 凭据至本地私有配置文件（原子替换+0600权限），避免并发写截断。"""
+    _write_private_atomic(token_path, creds.to_json())
 
 
 def _delete_keyring_token() -> None:
@@ -230,10 +250,17 @@ RCLONE_DRIVE_CONF_PATH = os.path.expanduser("~/.config/colab-cli/rclone_drive.co
 def _clear_local_session_store():
     """切换或退出 Google 账号时，清理本地缓存的旧账号 Colab 会话记录"""
     try:
-        existing = state.store.list()
-        if isinstance(existing, dict):
-            for name in list(existing.keys()):
-                state.store.remove(name)
+        with _quiet_colab_cli():
+            existing = state.store.list()
+            if isinstance(existing, dict):
+                names = list(existing.keys())
+            elif isinstance(existing, list):
+                names = [getattr(item, "name", None) for item in existing]
+            else:
+                names = []
+            for name in names:
+                if name:
+                    state.store.remove(name)
     except Exception:
         pass
     state._client = None
@@ -274,16 +301,17 @@ def _get_account_email() -> str:
 
 
 def cmd_auth_url():
-    client_config = _load_client_config()
-    flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-    flow.redirect_uri = REMOTE_REDIRECT_URI
-    # 显式传入 select_account consent，强制弹出 Google 多账号选择器以支持自由切换账号
-    auth_url, _ = flow.authorization_url(prompt="select_account consent", token_usage="remote")
-    os.makedirs(os.path.dirname(PKCE_VERIFIER_PATH), exist_ok=True)
-    if getattr(flow, "code_verifier", None):
-        with open(PKCE_VERIFIER_PATH, "w", encoding="utf-8") as f:
-            f.write(flow.code_verifier)
-    print(json.dumps({"ok": True, "auth_url": auth_url}))
+    try:
+        client_config = _load_client_config()
+        flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
+        flow.redirect_uri = REMOTE_REDIRECT_URI
+        # 显式传入 select_account consent，强制弹出 Google 多账号选择器以支持自由切换账号
+        auth_url, _ = flow.authorization_url(prompt="select_account consent", token_usage="remote")
+        if getattr(flow, "code_verifier", None):
+            _write_private_atomic(PKCE_VERIFIER_PATH, flow.code_verifier)
+        print(json.dumps({"ok": True, "auth_url": auth_url}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
 
 
 def cmd_auth_code(code: str):
@@ -314,8 +342,8 @@ def cmd_auth_code(code: str):
                     pass
         _save_token_file(creds)
         new_email = _get_account_email().strip().lower()
-        # 仅当切换到了不同 Google 账号时清理旧的云盘凭据；同账号重新授权保留已有 rclone_drive.conf
-        if prev_email and new_email and prev_email != new_email and os.path.exists(RCLONE_DRIVE_CONF_PATH):
+        # 仅当明确确认为同一 Google 账号时保留已有 rclone_drive.conf；切换账号或无法确认身份时强制清理旧云盘凭据
+        if (not prev_email or not new_email or prev_email != new_email) and os.path.exists(RCLONE_DRIVE_CONF_PATH):
             with contextlib.suppress(Exception):
                 os.remove(RCLONE_DRIVE_CONF_PATH)
         return cmd_auth_status()
@@ -1133,7 +1161,7 @@ if not shutil.which("rclone"):
         check=False,
     )
 
-subprocess.run(["bash", "-lc", "pkill -9 -f 'rclone authorize' || true"], check=False)
+subprocess.run(["bash", "-lc", "pkill -9 -f '[r]clone authorize' || true"], check=False)
 with contextlib.suppress(Exception):
     if os.path.exists("/tmp/.ec_rc_auth.log"):
         os.remove("/tmp/.ec_rc_auth.log")
@@ -1284,7 +1312,7 @@ print("EASYCOLAB_RC_LOG_END", flush=True)
 with contextlib.suppress(Exception):
     if os.path.exists("/tmp/.ec_rc_auth.log"):
         os.remove("/tmp/.ec_rc_auth.log")
-subprocess.run(["bash", "-lc", "pkill -9 -f 'rclone authorize' || true"], check=False)
+subprocess.run(["bash", "-lc", "pkill -9 -f '[r]clone authorize' || true"], check=False)
 """
     )
     outs_c = _exec_isolated_vm_code(target_session, step_c_code, timeout=60)
@@ -1390,7 +1418,7 @@ else:
                 history=state.history,
                 kernel_id=target_session.kernel_id if use_saved_kernel else None,
                 session_id=uuid.uuid4().hex,
-                on_kernel_started=_on_kid,
+                on_kernel_started=_on_kid if use_saved_kernel else None,
             )
 
         def _drivefs_hook(deserialize_msg, wsclient):
@@ -1569,6 +1597,9 @@ def cmd_wake(gpu_type: str, app_py_path: str):
     if not password:
         print("WAKE_ERROR: Set a management password before deploying", flush=True)
         return
+    if not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", password):
+        print("WAKE_ERROR: Management password must contain 24-256 URL-safe ASCII characters (A-Z, a-z, 0-9, _, -)", flush=True)
+        return
 
     try:
         session_name = "easycolab"
@@ -1611,8 +1642,8 @@ def cmd_wake(gpu_type: str, app_py_path: str):
                 dead_matching_eps.append(a.endpoint)
 
         if target_session is not None:
-            # 已复用目标型号实例：顺带释放重复同型号孤儿实例及本地记录过的旧异构实例，防止双倍扣费
-            extra_eps = list(dead_matching_eps)
+            # 已复用目标型号实例：顺带释放重复同型号孤儿实例、云端异型孤儿实例及本地记录过的旧实例，防止双倍扣费
+            extra_eps = list(dead_matching_eps) + [a.endpoint for a in other_assignments if a.endpoint]
             for a in matching_assignments:
                 if a.endpoint != target_session.endpoint:
                     extra_eps.append(a.endpoint)
@@ -1683,9 +1714,12 @@ def cmd_wake(gpu_type: str, app_py_path: str):
         boot_code = r"""
 import os, sys, time, re, shutil, subprocess
 
-with open(ADMIN_STAGE, encoding="ascii") as stream:
-    admin_password = stream.read()
-os.unlink(ADMIN_STAGE)
+try:
+    with open(ADMIN_STAGE, encoding="ascii") as stream:
+        admin_password = stream.read()
+finally:
+    if os.path.exists(ADMIN_STAGE):
+        os.unlink(ADMIN_STAGE)
 
 if not shutil.which("nginx"):
     subprocess.run(["apt-get", "update", "-qq"], check=True)
@@ -1804,12 +1838,14 @@ else:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", "fla-core", "flash-linear-attention"], check=False)
 
 # 2. 检查是否已有运行中的 app.py 或 llama-server，先清理旧进程释放 GPU 显存
-subprocess.run(["pkill", "-f", "python.*/content/app.py"], check=False)
+subprocess.run(["pkill", "-f", "python.*app\\.py"], check=False)
 subprocess.run(["pkill", "-f", "llama-server"], check=False)
-time.sleep(1)
-subprocess.run(["pkill", "-9", "-f", "python.*/content/app.py"], check=False)
 subprocess.run(["pkill", "-f", "nginx.*easycolab-auth-"], check=False)
 subprocess.run(["pkill", "-f", "frpc_linux_amd64"], check=False)
+time.sleep(1.5)
+subprocess.run(["pkill", "-9", "-f", "python.*app\\.py"], check=False)
+subprocess.run(["pkill", "-9", "-f", "nginx.*easycolab-auth-"], check=False)
+time.sleep(0.5)
 
 # 3. 后台启动 /content/app.py 并等待 gradio.live 链接生成
 log_path = "/content/easycolab_server.log"
@@ -1820,7 +1856,7 @@ with open(log_path, "w") as out_f:
     child_env = {**os.environ, "EASYCOLAB_ADMIN_PASSWORD": admin_password}
     if INITIAL_IDLE_MINUTES is not None:
         child_env["EASYCOLAB_IDLE_TIMEOUT_MINUTES"] = str(INITIAL_IDLE_MINUTES)
-    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", env=child_env, stdout=out_f, stderr=subprocess.STDOUT)
+    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", env=child_env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
 
 url_re = re.compile(r"^EasyColab URL: (https://[a-zA-Z0-9-]+\.gradio\.live)$", re.MULTILINE)
 found_url = None
@@ -2076,12 +2112,12 @@ def _open_colab_proxy_ws(s: SessionState, kernel_id: str, timeout_s: float = 15.
 
 
 def _drain_proxy_ws_frames(ws: websocket.WebSocket, wait_s: float = 1.0, stop_on_msg_id: str = "") -> bool:
-    """排空服务端下发的 Jupyter 消息与控制帧（自动回复 Ping -> Pong，遇到 Close 立即返回 False）"""
+    """排空服务端下发的 Jupyter 消息与控制帧（自动回复 Ping -> Pong，遇到 Close 或等待 execute_reply 超时返回 False）"""
     deadline = time.time() + max(0.05, wait_s)
     while True:
         rem = deadline - time.time()
         if rem <= 0:
-            return True
+            return not bool(stop_on_msg_id)
         try:
             ws.settimeout(min(rem, 1.0))
             opcode, frame = ws.recv_data(control_frame=True)
@@ -2092,7 +2128,9 @@ def _drain_proxy_ws_frames(ws: websocket.WebSocket, wait_s: float = 1.0, stop_on
                 if stop_on_msg_id in raw_txt and '"execute_reply"' in raw_txt:
                     return True
         except websocket.WebSocketTimeoutException:
-            return True
+            if time.time() >= deadline:
+                return not bool(stop_on_msg_id)
+            continue
         except Exception:
             return False
 
@@ -2259,7 +2297,8 @@ def cmd_keepalive_daemon():
 
             now = time.time()
             min_ttl = min((_session_token_ttl_seconds(s) for s in local_sessions.values()), default=3600.0)
-            if force_resync or (now - last_sync_ts) >= 480.0 or min_ttl < 600.0:
+            sync_cooldown = (now - last_sync_ts) >= 60.0
+            if force_resync or (now - last_sync_ts) >= 480.0 or (min_ttl < 600.0 and sync_cooldown):
                 try:
                     local_sessions, _ = _sync_and_adopt_sessions()
                     last_sync_ts = time.time()
@@ -2553,12 +2592,21 @@ def main(argv=None):
 
 def run_cli(argv=None):
     """供独立 CLI 或打包后的 Windows exe (--bridge-cli) 子进程模式统一调用"""
+    exit_code = 0
     try:
         main(argv)
+    except SystemExit as se:
+        exit_code = se.code if isinstance(se.code, int) else (0 if se.code is None else 1)
+    except KeyboardInterrupt:
+        exit_code = 130
+    except BaseException:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        exit_code = 1
     finally:
         sys.stdout.flush()
         sys.stderr.flush()
-        os._exit(0)
+        os._exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -141,10 +141,13 @@ fun StudioViewModel.fetchTrendingHFModels(
             val parsed = mutableListOf<HFTrendingModelItem>()
             if (isConnected && base.isNotEmpty()) {
                 try {
-                    val encTok = URLEncoder.encode(tok, "UTF-8")
                     val encSq = URLEncoder.encode(sq, "UTF-8")
-                    val url = "$base/minimax_api/hf_trending?category=$cat&limit=12&hf_token=$encTok&force_refresh=$forceRefresh&search_query=$encSq"
-                    val req = Request.Builder().url(url).get().build()
+                    val url = "$base/minimax_api/hf_trending?category=$cat&limit=12&force_refresh=$forceRefresh&search_query=$encSq"
+                    val rb = adminRequestBuilder(url).get()
+                    if (tok.isNotEmpty()) {
+                        rb.header("X-HF-Token", tok)
+                    }
+                    val req = rb.build()
                     apiClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val root = JSONObject(resp.body?.string() ?: "{}")
@@ -207,7 +210,7 @@ fun StudioViewModel.fetchTrendingHFModels(
                             .url("$host$qpath")
                             .header("User-Agent", "EasyColab-Android/2.0")
                             .get()
-                        if (tok.isNotEmpty()) {
+                        if (tok.isNotEmpty() && host == "https://huggingface.co") {
                             rb.header("Authorization", "Bearer $tok")
                         }
                         apiClient.newCall(rb.build()).execute().use { resp ->
@@ -290,7 +293,7 @@ fun StudioViewModel.fetchHFModelDetail(repoIdRaw: String) {
                         .url("$host/api/models/$cleanId?blobs=true")
                         .header("User-Agent", "EasyColab-Android/2.0")
                         .get()
-                    if (tok.isNotEmpty()) rb.header("Authorization", "Bearer $tok")
+                    if (tok.isNotEmpty() && host == "https://huggingface.co") rb.header("Authorization", "Bearer $tok")
                     apiClient.newCall(rb.build()).execute().use { resp ->
                         if (resp.isSuccessful) {
                             meta = JSONObject(resp.body?.string() ?: "{}")
@@ -353,7 +356,7 @@ fun StudioViewModel.fetchHFModelDetail(repoIdRaw: String) {
             for (host in listOf("https://huggingface.co", "https://hf-mirror.com")) {
                 try {
                     val rb = Request.Builder().url("$host/$rid/raw/main/README.md").get()
-                    if (tok.isNotEmpty()) rb.header("Authorization", "Bearer $tok")
+                    if (tok.isNotEmpty() && host == "https://huggingface.co") rb.header("Authorization", "Bearer $tok")
                     apiClient.newCall(rb.build()).execute().use { resp ->
                         if (resp.isSuccessful) {
                             var raw = (resp.body?.string() ?: "").take(24000)
@@ -706,7 +709,26 @@ fun StudioViewModel.selectMedia(file: File) {
     if (file.extension.equals("mp4", ignoreCase = true)) {
         currentPreviewBitmap = null
     } else {
-        currentPreviewBitmap = BitmapFactory.decodeFile(file.absolutePath)
+        val targetPath = file.absolutePath
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(targetPath, bounds)
+                    var sample = 1
+                    val maxEdge = 1920
+                    while (bounds.outWidth / sample > maxEdge || bounds.outHeight / sample > maxEdge) {
+                        sample *= 2
+                    }
+                    BitmapFactory.decodeFile(targetPath, BitmapFactory.Options().apply { inSampleSize = sample })
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (currentMediaFile?.absolutePath == targetPath) {
+                currentPreviewBitmap = bmp
+            }
+        }
     }
 }
 
@@ -738,21 +760,29 @@ fun StudioViewModel.deleteLocalMediaFile(file: File) {
 }
 
 internal suspend fun StudioViewModel.downloadMediaToLocal(remoteUrl: String, filename: String, elapsedSeconds: Double?) {
-    val cleanFilename = filename.substringAfterLast('/')
+    val cleanFilename = filename.replace('\\', '/').substringAfterLast('/').trim()
+    if (cleanFilename.isEmpty() || cleanFilename == "." || cleanFilename == "..") return
+    val baseCanonical = localGalleryDir.canonicalPath
     val destFile = File(localGalleryDir, cleanFilename)
+    if (!destFile.canonicalPath.startsWith("$baseCanonical${File.separator}")) return
     val alreadyExists = destFile.exists()
     try {
         val ok = withContext(Dispatchers.IO) {
-            val req = Request.Builder().url(remoteUrl).get().build()
+            val req = adminRequestBuilder(remoteUrl).get().build()
             apiClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext false
                 val body = resp.body ?: return@withContext false
                 val tmpFile = File(localGalleryDir, "$cleanFilename.part")
-                FileOutputStream(tmpFile).use { out ->
-                    body.byteStream().copyTo(out)
+                try {
+                    FileOutputStream(tmpFile).use { out ->
+                        body.byteStream().copyTo(out)
+                    }
+                    if (destFile.exists()) destFile.delete()
+                    tmpFile.renameTo(destFile)
+                } catch (e: Exception) {
+                    tmpFile.delete()
+                    throw e
                 }
-                if (destFile.exists()) destFile.delete()
-                tmpFile.renameTo(destFile)
             }
         }
         if (!ok) return
@@ -831,14 +861,19 @@ fun StudioViewModel.saveMediaToSystemGallery(file: File, silent: Boolean = false
                         try { resolver.delete(targetUri, null, null) } catch (_: Exception) {}
                         return@withContext false
                     }
-                    outStream.use { out ->
-                        file.inputStream().use { it.copyTo(out) }
+                    try {
+                        outStream.use { out ->
+                            file.inputStream().use { it.copyTo(out) }
+                        }
+                        val finalizeValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        resolver.update(targetUri, finalizeValues, null, null)
+                        true
+                    } catch (writeErr: Exception) {
+                        try { resolver.delete(targetUri, null, null) } catch (_: Exception) {}
+                        throw writeErr
                     }
-                    val finalizeValues = ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }
-                    resolver.update(targetUri, finalizeValues, null, null)
-                    true
                 } else {
                     val pubRoot = Environment.getExternalStoragePublicDirectory(
                         if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES

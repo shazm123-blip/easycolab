@@ -794,8 +794,17 @@ private fun AddCustomHFModelDialog(vm: StudioViewModel) {
                     TextButton(
                         onClick = {
                             val clean = vm.customRepoInput.trim()
-                            val url = if (clean.contains('/')) "https://huggingface.co/$clean"
-                            else "https://huggingface.co/models?sort=trending"
+                            val url = when {
+                                clean.startsWith("https://", ignoreCase = true) || clean.startsWith("http://", ignoreCase = true) -> clean
+                                clean.contains('/') -> {
+                                    val stripped = clean
+                                        .removePrefix("huggingface.co/")
+                                        .removePrefix("hf.co/")
+                                        .trimStart('/')
+                                    "https://huggingface.co/$stripped"
+                                }
+                                else -> "https://huggingface.co/models?sort=trending"
+                            }
                             vm.openExternalOrCustomTab(context, url)
                         },
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)

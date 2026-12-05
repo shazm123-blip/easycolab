@@ -198,7 +198,7 @@ pub async fn cmd_stop_all() {
 
     let store = SessionStore::new(paths.sessions_json.clone());
     let colab = ColabClient::new(http, paths);
-    let (local_sessions, assignments) = colab.sync_sessions(&store).await;
+    let (local_sessions, assignments) = colab.sync_and_adopt_sessions(&store).await;
     let mut endpoints_to_release: Vec<String> = Vec::new();
 
     let flush_code = "\
@@ -446,9 +446,12 @@ async fn allocate_fresh_session(
 const BOOT_CODE_BODY: &str = r#"
 import os, sys, time, re, shutil, subprocess
 
-with open(ADMIN_STAGE, encoding="ascii") as stream:
-    admin_password = stream.read()
-os.unlink(ADMIN_STAGE)
+try:
+    with open(ADMIN_STAGE, encoding="ascii") as stream:
+        admin_password = stream.read()
+finally:
+    if os.path.exists(ADMIN_STAGE):
+        os.unlink(ADMIN_STAGE)
 
 if not shutil.which("nginx"):
     subprocess.run(["apt-get", "update", "-qq"], check=True)
@@ -583,7 +586,7 @@ with open(log_path, "w") as out_f:
     child_env = {**os.environ, "EASYCOLAB_ADMIN_PASSWORD": admin_password}
     if INITIAL_IDLE_MINUTES is not None:
         child_env["EASYCOLAB_IDLE_TIMEOUT_MINUTES"] = str(INITIAL_IDLE_MINUTES)
-    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", env=child_env, stdout=out_f, stderr=subprocess.STDOUT)
+    subprocess.Popen([sys.executable, "-u", "/content/app.py"], cwd="/content", env=child_env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
 
 url_re = re.compile(r"^EasyColab URL: (https://[a-zA-Z0-9-]+\.gradio\.live)$", re.MULTILINE)
 found_url = None
@@ -618,6 +621,15 @@ pub async fn cmd_wake(gpu_type: String, app_py_path: Option<String>) {
     let password = std::env::var("EASYCOLAB_ADMIN_PASSWORD").unwrap_or_default();
     if password.is_empty() {
         println!("WAKE_ERROR: Set a management password before deploying");
+        let _ = io::stdout().flush();
+        return;
+    }
+    let valid_pw = (24..=256).contains(&password.len())
+        && password
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_pw {
+        println!("WAKE_ERROR: Management password must contain 24-256 URL-safe ASCII characters (A-Z, a-z, 0-9, _, -)");
         let _ = io::stdout().flush();
         return;
     }
@@ -1052,6 +1064,8 @@ pub async fn cmd_keepalive_daemon() {
     }
 
     let store = SessionStore::new(paths.sessions_json.clone());
+    let http_chk = http.clone();
+    let paths_chk = paths.clone();
     let colab = ColabClient::new(http, paths);
     let mut ws_map: HashMap<String, (WsStream, String, String)> = HashMap::new();
     let mut local_sessions: BTreeMap<String, SessionState> = BTreeMap::new();
@@ -1073,7 +1087,7 @@ pub async fn cmd_keepalive_daemon() {
             .fold(3600.0_f64, f64::min);
         let sync_due = force_resync
             || last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(480))
-            || min_ttl < 600.0;
+            || (min_ttl < 600.0 && last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)));
 
         if sync_due {
             let (synced, _) = colab.sync_and_adopt_sessions(&store).await;
@@ -1233,15 +1247,21 @@ pub async fn cmd_keepalive_daemon() {
                 }
                 Err(err) => {
                     last_usage = Some(Instant::now());
+                    let still_logged_in = load_saved_credentials(&http_chk, &paths_chk)
+                        .await
+                        .is_some();
                     emit_keepalive(
                         &json!({
                             "ok": false,
-                            "logged_in": true,
+                            "logged_in": still_logged_in,
                             "ws_connected": any_ws_ok,
                             "warning": err.to_string(),
                         }),
                         &stop,
                     );
+                    if !still_logged_in {
+                        break;
+                    }
                 }
             }
         }

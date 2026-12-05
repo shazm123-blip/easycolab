@@ -619,13 +619,18 @@ fun analyzeHFModelSizingJson(item: JSONObject, repoId: String, isGguf: Boolean):
         ?: gg?.optLong("total", 0L)?.takeIf { it > 0L }
         ?: 0L
     if (totalParams <= 0L) {
-        val m = Regex("(?:^|[-_/])(\\d+(?:\\.\\d+)?)\\s*([bBmMtT])(?:[-_/\\b]|$)").find(repoId)
+        val m = Regex("(?:^|[-_/])(\\d+(?:\\.\\d+)?)\\s*([bBmMtT])(?:[-_/]|\\b|$)").find(repoId)
         if (m != null) {
             val v = m.groupValues[1].toDoubleOrNull() ?: 0.0
-            when (m.groupValues[2].uppercase()) {
-                "T" -> totalParams = (v * 1_000_000_000_000.0).toLong()
-                "B" -> totalParams = (v * 1_000_000_000.0).toLong()
-                "M" -> totalParams = (v * 1_000_000.0).toLong()
+            val mult = when (m.groupValues[2].uppercase()) {
+                "T" -> 1_000_000_000_000.0
+                "B" -> 1_000_000_000.0
+                "M" -> 1_000_000.0
+                else -> 0.0
+            }
+            val scaled = v * mult
+            if (scaled.isFinite() && scaled > 0.0 && scaled < 1e16) {
+                totalParams = scaled.toLong()
             }
         }
     }

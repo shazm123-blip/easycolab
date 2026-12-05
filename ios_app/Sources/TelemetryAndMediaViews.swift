@@ -3,6 +3,7 @@ import SafariServices
 import AuthenticationServices
 import AVKit
 import AVFoundation
+import ImageIO
 
 // MARK: - Native UIKit Wrappers (ASWebAuthenticationSession, SFSafariViewController & Share Sheet)
 
@@ -400,14 +401,82 @@ struct MediaStageCard: View {
 
 // MARK: - Gallery Tab View (MP4 Video & PNG Poster Library)
 
+private final class LocalMediaThumbCache {
+    static let shared = LocalMediaThumbCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 80
+        return c
+    }()
+
+    func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func set(_ img: UIImage, for key: String) {
+        cache.setObject(img, forKey: key as NSString)
+    }
+}
+
+struct AsyncLocalImageView: View {
+    let url: URL
+    let maxPixelSize: Int
+    let contentMode: ContentMode
+    @State private var image: UIImage? = nil
+
+    private var cacheKey: String { "\(url.path)#\(maxPixelSize)" }
+
+    var body: some View {
+        Group {
+            if let img = image ?? LocalMediaThumbCache.shared.image(for: cacheKey) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                Color.black.opacity(0.06)
+            }
+        }
+        .task(id: cacheKey) {
+            if let cached = LocalMediaThumbCache.shared.image(for: cacheKey) {
+                image = cached
+                return
+            }
+            let targetURL = url
+            let maxPx = maxPixelSize
+            let key = cacheKey
+            let decoded: UIImage? = await Task.detached(priority: .utility) {
+                guard let src = CGImageSourceCreateWithURL(targetURL as CFURL, nil) else {
+                    return UIImage(contentsOfFile: targetURL.path)
+                }
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPx
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                    return UIImage(cgImage: cg)
+                }
+                return UIImage(contentsOfFile: targetURL.path)
+            }.value
+            if let decoded {
+                LocalMediaThumbCache.shared.set(decoded, for: key)
+                image = decoded
+            }
+        }
+    }
+}
+
 struct VideoThumbnailView: View {
     let url: URL
     @State private var thumbnail: UIImage? = nil
 
+    private var cacheKey: String { "vid#\(url.path)" }
+
     var body: some View {
         ZStack {
-            if let thumbnail {
-                Image(uiImage: thumbnail)
+            if let img = thumbnail ?? LocalMediaThumbCache.shared.image(for: cacheKey) {
+                Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
             } else {
@@ -419,13 +488,23 @@ struct VideoThumbnailView: View {
                 .shadow(radius: 4)
         }
         .task(id: url) {
-            guard thumbnail == nil else { return }
-            let asset = AVURLAsset(url: url)
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 420, height: 420)
-            if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) {
-                thumbnail = UIImage(cgImage: cg)
+            if let cached = LocalMediaThumbCache.shared.image(for: cacheKey) {
+                thumbnail = cached
+                return
+            }
+            let targetURL = url
+            let key = cacheKey
+            let extracted: UIImage? = await Task.detached(priority: .utility) {
+                let asset = AVURLAsset(url: targetURL)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 420, height: 420)
+                guard let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) else { return nil }
+                return UIImage(cgImage: cg)
+            }.value
+            if let extracted {
+                LocalMediaThumbCache.shared.set(extracted, for: key)
+                thumbnail = extracted
             }
         }
     }
@@ -533,10 +612,8 @@ struct GalleryTabView: View {
 
     private func activeViewerCard(_ item: LocalMediaItem) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if item.isImage, let img = UIImage(contentsOfFile: item.url.path) {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFit()
+            if item.isImage {
+                AsyncLocalImageView(url: item.url, maxPixelSize: 1200, contentMode: .fit)
                     .frame(maxHeight: 340)
                     .frame(maxWidth: .infinity)
                     .background(Color.black.opacity(0.05))
@@ -621,10 +698,8 @@ struct GalleryTabView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottomTrailing) {
                     Group {
-                        if item.isImage, let img = UIImage(contentsOfFile: item.url.path) {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFill()
+                        if item.isImage {
+                            AsyncLocalImageView(url: item.url, maxPixelSize: 420, contentMode: .fill)
                         } else {
                             VideoThumbnailView(url: item.url)
                         }

@@ -688,14 +688,15 @@ extension MainStudioView {
         let anthropicBase = baseHost
         let displayKey = vm.apiKeyEnabled ? vm.apiAccessKey : "sk-no-key-required"
         let activeLLMRepo: String = {
-            if vm.selectedModelId == "qwen38_27b_gguf" { return "unsloth/Qwen3.8-27B-GGUF" }
-            if vm.selectedModelId == "qwen38_27b" { return "Qwen/Qwen3.8-27B" }
-            if vm.loadedModelIds.contains("qwen38_27b_gguf") && !vm.loadedModelIds.contains("qwen38_27b") {
-                return "unsloth/Qwen3.8-27B-GGUF"
+            if vm.activeModelSpec.modality == .llmVLM && !vm.activeModelSpec.repoId.isEmpty {
+                return vm.activeModelSpec.repoId
+            }
+            if let loadedLLM = vm.allAvailableModels.first(where: { $0.modality == .llmVLM && vm.loadedModelIds.contains($0.id) && !$0.repoId.isEmpty }) {
+                return loadedLLM.repoId
             }
             return "Qwen/Qwen3.8-27B"
         }()
-        let activeLLMDisplayName = activeLLMRepo.contains("GGUF") ? "Qwen3.8-27B-GGUF" : "Qwen3.8-27B"
+        let activeLLMDisplayName = activeLLMRepo.split(separator: "/").last.map(String.init) ?? activeLLMRepo
 
         let samplePrompt1 = L("用三句话解释量子纠缠，并展示思考过程", "Explain quantum entanglement in 3 sentences with reasoning")
         let samplePrompt2 = L("帮我设计一个高并发网关架构", "Design a high-concurrency API gateway architecture")

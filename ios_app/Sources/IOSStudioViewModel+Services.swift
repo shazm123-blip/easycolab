@@ -72,18 +72,21 @@ extension IOSStudioViewModel {
         defer { isLoadingTrendingHF = false }
 
         let base = normalizedBaseURL
+        let tok = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if isConnected, !base.isEmpty {
             var comps = URLComponents(string: "\(base)/minimax_api/hf_trending")
             comps?.queryItems = [
                 URLQueryItem(name: "category", value: cat),
                 URLQueryItem(name: "limit", value: "12"),
-                URLQueryItem(name: "hf_token", value: hfToken),
                 URLQueryItem(name: "force_refresh", value: forceRefresh ? "true" : "false"),
                 URLQueryItem(name: "search_query", value: sq)
             ]
             if let url = comps?.url {
-                var req = URLRequest(url: url)
+                var req = adminRequest(url)
                 req.timeoutInterval = 12
+                if !tok.isEmpty {
+                    req.setValue(tok, forHTTPHeaderField: "X-HF-Token")
+                }
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    let dec = try? JSONDecoder().decode(HFTrendingAPIResponse.self, from: data),
@@ -95,7 +98,9 @@ extension IOSStudioViewModel {
         }
 
         let expandQS = "&expand[]=safetensors&expand[]=gguf&expand[]=likes&expand[]=downloads&expand[]=pipeline_tag&expand[]=tags&expand[]=gated"
-        let encodedSQ = sq.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        var queryValueAllowed = CharacterSet.urlQueryAllowed
+        queryValueAllowed.remove(charactersIn: "&=+#")
+        let encodedSQ = sq.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? ""
         let searchQS = encodedSQ.isEmpty ? "" : "&search=\(encodedSQ)"
 
         let queryPaths: [String]
@@ -120,7 +125,6 @@ extension IOSStudioViewModel {
             queryPaths = ["/api/models?sort=trendingScore&direction=-1&limit=22\(searchQS)\(expandQS)"]
         }
 
-        let tok = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         var parsed: [HFTrendingModelItem] = []
         var seen = Set<String>()
 
@@ -131,7 +135,7 @@ extension IOSStudioViewModel {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 10
                 req.setValue("EasyColab-iOS/2.0", forHTTPHeaderField: "User-Agent")
-                if !tok.isEmpty {
+                if !tok.isEmpty && host == "https://huggingface.co" {
                     req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
                 }
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -219,12 +223,14 @@ extension IOSStudioViewModel {
         if isConnected, !base.isEmpty {
             var comps = URLComponents(string: "\(base)/minimax_api/hf_model_detail")
             comps?.queryItems = [
-                URLQueryItem(name: "repo_id", value: cleanId),
-                URLQueryItem(name: "hf_token", value: tok)
+                URLQueryItem(name: "repo_id", value: cleanId)
             ]
             if let url = comps?.url {
-                var req = URLRequest(url: url)
+                var req = adminRequest(url)
                 req.timeoutInterval = 14
+                if !tok.isEmpty {
+                    req.setValue(tok, forHTTPHeaderField: "X-HF-Token")
+                }
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    let dec = try? JSONDecoder().decode(HFModelDetailInfo.self, from: data),
@@ -241,7 +247,7 @@ extension IOSStudioViewModel {
             var req = URLRequest(url: url)
             req.timeoutInterval = 12
             req.setValue("EasyColab-iOS/2.0", forHTTPHeaderField: "User-Agent")
-            if !tok.isEmpty {
+            if !tok.isEmpty && host == "https://huggingface.co" {
                 req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
             if let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -355,7 +361,7 @@ extension IOSStudioViewModel {
             var rReq = URLRequest(url: rURL)
             rReq.timeoutInterval = 6
             rReq.setValue("EasyColab-iOS/2.0", forHTTPHeaderField: "User-Agent")
-            if !tok.isEmpty {
+            if !tok.isEmpty && host == "https://huggingface.co" {
                 rReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
             if let (rData, rResp) = try? await URLSession.shared.data(for: rReq),
@@ -416,7 +422,7 @@ extension IOSStudioViewModel {
         let base = normalizedBaseURL
         if isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/custom_model/register") {
             do {
-                var req = URLRequest(url: url)
+                var req = adminRequest(url)
                 req.httpMethod = "POST"
                 req.timeoutInterval = 35
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -518,7 +524,7 @@ extension IOSStudioViewModel {
         }
         let base = normalizedBaseURL
         if isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/custom_model/remove") {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["model_id": spec.id, "delete_files": false])
@@ -544,7 +550,7 @@ extension IOSStudioViewModel {
         }
         let isHeavyTaskActive = isGenerating || isLoadingModel || isDownloadingWeights
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.timeoutInterval = isHeavyTaskActive ? 28 : 20
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -578,34 +584,36 @@ extension IOSStudioViewModel {
 
     func startBackgroundTelemetryLoop() {
         heartbeatTask?.cancel()
-        heartbeatTask = Task {
-            if !normalizedBaseURL.isEmpty {
-                await checkColabStatus(silent: true)
+        heartbeatTask = Task { [weak self] in
+            if let initialSelf = self, !initialSelf.normalizedBaseURL.isEmpty {
+                await initialSelf.checkColabStatus(silent: true)
             }
             var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self else { break }
+                if Task.isCancelled { break }
                 tick += 1
-                if isConnected {
-                    let isHeavyTask = isGenerating || isLoadingModel || isDownloadingWeights
+                if self.isConnected {
+                    let isHeavyTask = self.isGenerating || self.isLoadingModel || self.isDownloadingWeights
                     if !isHeavyTask || tick % 5 == 0 {
-                        await checkColabStatus(silent: true)
+                        await self.checkColabStatus(silent: true)
                     }
-                } else if !normalizedBaseURL.isEmpty && tick % 4 == 0 {
-                    await checkColabStatus(silent: true)
+                } else if !self.normalizedBaseURL.isEmpty && tick % 4 == 0 {
+                    await self.checkColabStatus(silent: true)
                 }
 
-                if tick % 16 == 0 && cliLoggedIn && !isWakingColab {
-                    let shouldKeepalive = isConnected && (
-                        isGenerating || isDownloadingWeights || isLoadingModel || comfyStarting || comfyQueueRunning > 0 || comfyQueuePending > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
+                if tick % 16 == 0 && self.cliLoggedIn && !self.isWakingColab {
+                    let shouldKeepalive = self.isConnected && (
+                        self.isGenerating || self.isDownloadingWeights || self.isLoadingModel || self.comfyStarting || self.comfyQueueRunning > 0 || self.comfyQueuePending > 0 || self.idleTimeoutMinutes <= 0 || self.idleRemainingSeconds > 75
                     )
                     if shouldKeepalive {
                         let st = await ColabNativeBridge.shared.keepalive()
-                        if let bal = st.paidBalance { officialCUBalance = bal }
-                        if let rate = st.burnRateHourly { officialBurnRate = rate }
-                        activeVMCount = st.activeAssignments
+                        if let bal = st.paidBalance { self.officialCUBalance = bal }
+                        if let rate = st.burnRateHourly { self.officialBurnRate = rate }
+                        self.activeVMCount = st.activeAssignments
                     } else {
-                        await refreshOfficialColabAccountUsage()
+                        await self.refreshOfficialColabAccountUsage()
                     }
                 }
             }
@@ -618,14 +626,22 @@ extension IOSStudioViewModel {
         var targetModel = selectedModelId
         if activeModelSpec.isCustom, let regURL = URL(string: "\(base)/minimax_api/custom_model/register") {
             let curSpec = activeModelSpec
-            var regReq = URLRequest(url: regURL)
+            var regReq = adminRequest(regURL)
             regReq.httpMethod = "POST"
             regReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let modalityHintStr: String = {
+                switch curSpec.modality {
+                case .image: return "image"
+                case .videoAudio, .video: return "video_audio"
+                case .llmVLM: return "llm_vlm"
+                case .comfyUI: return "auto"
+                }
+            }()
             regReq.httpBody = try? JSONSerialization.data(withJSONObject: [
                 "repo_id": curSpec.repoId,
                 "include_pattern": curSpec.includePattern,
                 "custom_name": curSpec.nameZh,
-                "modality_hint": "auto",
+                "modality_hint": modalityHintStr,
                 "hf_token": hfToken,
                 "auto_download": false
             ])
@@ -641,7 +657,7 @@ extension IOSStudioViewModel {
         modelTaskProgress = 0.05
         statusMessage = L("正在启动云端 8 线程高速下载 \(activeModelSpec.name)...", "Starting 8-thread cloud download for \(activeModelSpec.name)...")
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -657,7 +673,7 @@ extension IOSStudioViewModel {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !isConnected { break }
                 if let sURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await URLSession.shared.data(from: sURL),
+                   let (sData, _) = try? await URLSession.shared.data(for: adminRequest(sURL)),
                    let sDec = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
                     applyStatusResponse(sDec)
                     if let msg = sDec.task_message, !msg.isEmpty { statusMessage = localizeServerText(msg) }
@@ -686,7 +702,7 @@ extension IOSStudioViewModel {
         modelTaskProgress = 0.15
         statusMessage = L("正在装载 \(activeModelSpec.name) 至云端 GPU 显存...", "Loading \(activeModelSpec.name) into cloud GPU VRAM...")
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -705,7 +721,7 @@ extension IOSStudioViewModel {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !isConnected { break }
                 if let sURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await URLSession.shared.data(from: sURL),
+                   let (sData, _) = try? await URLSession.shared.data(for: adminRequest(sURL)),
                    let sDec = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
                     applyStatusResponse(sDec)
                     if let msg = sDec.task_message, !msg.isEmpty { statusMessage = localizeServerText(msg) }
@@ -728,7 +744,7 @@ extension IOSStudioViewModel {
         isUnloadingModel = true
         defer { isUnloadingModel = false }
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.timeoutInterval = 20
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -746,7 +762,7 @@ extension IOSStudioViewModel {
         idleTimeoutMinutes = minutes
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/config_idle") else { return }
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["idle_timeout_minutes": minutes])
@@ -759,7 +775,7 @@ extension IOSStudioViewModel {
     func syncContextLengthToColab() async {
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/config_context") else { return }
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["context_length": contextLengthTokens])
@@ -778,7 +794,7 @@ extension IOSStudioViewModel {
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/config_api_key") else { return }
         let key = apiKeyEnabled ? apiAccessKey.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["api_key": key])
@@ -806,7 +822,7 @@ extension IOSStudioViewModel {
         comfyProgress = 0.05
         statusMessage = L("正在部署云端 ComfyUI 并挂载 Google Drive 持久化...", "Deploying cloud ComfyUI & mounting Google Drive...")
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.timeoutInterval = 30
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -836,7 +852,7 @@ extension IOSStudioViewModel {
     func stopRemoteComfyUI() async {
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/comfyui/stop") else { return }
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.timeoutInterval = 35
         if let (data, _) = try? await URLSession.shared.data(for: req),
@@ -849,7 +865,7 @@ extension IOSStudioViewModel {
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/comfyui/sync_drive") else { return }
         comfySyncingDrive = true
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.timeoutInterval = 90
         if let (data, _) = try? await URLSession.shared.data(for: req),
@@ -869,7 +885,7 @@ extension IOSStudioViewModel {
         comfyProgress = 0.04
         statusMessage = L("正在一键配齐「\(pack.localizedTitle)」...", "Installing preset pack \"\(pack.localizedTitle)\"...")
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.timeoutInterval = 30
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -900,7 +916,7 @@ extension IOSStudioViewModel {
         guard !src.isEmpty, isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/comfyui/download_weight") else { return }
         comfyDownloadingWeight = true
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -1018,17 +1034,27 @@ extension IOSStudioViewModel {
     }
 
     func downloadMediaToLocal(from remoteURL: URL, filename: String, elapsedSeconds: Double?) async {
-        let alreadyExists = FileManager.default.fileExists(atPath: localSaveDir.appendingPathComponent(filename).path)
+        let cleanName = (filename.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, cleanName != ".", cleanName != ".." else { return }
+        let baseDirURL = localSaveDir.standardizedFileURL
+        let destURL = baseDirURL.appendingPathComponent(cleanName).standardizedFileURL
+        guard destURL.path.hasPrefix(baseDirURL.path + "/") else { return }
+        let alreadyExists = FileManager.default.fileExists(atPath: destURL.path)
         do {
-            let (tempURL, resp) = try await URLSession.shared.download(from: remoteURL)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let destURL = localSaveDir.appendingPathComponent(filename)
+            let (tempURL, resp) = try await URLSession.shared.download(for: adminRequest(remoteURL))
+            let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard httpCode == 200 else {
+                try? FileManager.default.removeItem(at: tempURL)
+                statusMessage = L("下载成片失败 (HTTP \(httpCode))", "Failed to download media (HTTP \(httpCode))")
+                return
+            }
             if FileManager.default.fileExists(atPath: destURL.path) {
                 try? FileManager.default.removeItem(at: destURL)
             }
             try FileManager.default.moveItem(at: tempURL, to: destURL)
             if let el = elapsedSeconds, el > 0 {
-                mediaElapsedMap[filename] = el
+                mediaElapsedMap[cleanName] = el
             }
             refreshLocalMedia()
             selectMedia(destURL, autoPlay: true)
@@ -1036,7 +1062,7 @@ extension IOSStudioViewModel {
             if autoSaveToPhotos && !alreadyExists {
                 await saveMediaToSystemPhotos(url: destURL, silent: true)
             } else {
-                showToast(L("已下载成片: \(filename)", "Saved: \(filename)"))
+                showToast(L("已下载成片: \(cleanName)", "Saved: \(cleanName)"))
             }
         } catch {
             statusMessage = L("下载成片失败: \(error.localizedDescription)", "Failed to download media: \(error.localizedDescription)")

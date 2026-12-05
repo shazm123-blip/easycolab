@@ -151,18 +151,24 @@ pub async fn exec_isolated_vm_code(
 }
 
 fn open_url_in_system_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = Command::new("open")
-            .arg(url)
+            .arg(trimmed)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Use rundll32 directly instead of `cmd /C start` so `&` query separators
+        // in OAuth URLs are never interpreted or truncated by cmd.exe.
+        let _ = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -170,7 +176,7 @@ fn open_url_in_system_browser(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = Command::new("xdg-open")
-            .arg(url)
+            .arg(trimmed)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -429,19 +435,24 @@ async fn run_dfs_mount_once(
 ) -> Result<Vec<KernelOutputItem>> {
     if !use_saved_kernel {
         sess.kernel_id = None;
-        sess.session_id = None;
+        sess.session_id = Some(uuid::Uuid::new_v4().simple().to_string());
+    } else if sess.session_id.as_deref().unwrap_or("").is_empty() {
+        sess.session_id = Some(uuid::Uuid::new_v4().simple().to_string());
     }
     let kid = if let Some(k) = sess.kernel_id.clone().filter(|s| !s.is_empty()) {
         k
     } else {
         let k = client.start_fresh_kernel(sess, 20.0).await?;
-        sess.kernel_id = Some(k.clone());
-        store.add(sess.clone());
+        if use_saved_kernel {
+            sess.kernel_id = Some(k.clone());
+            store.add(sess.clone());
+        }
         k
     };
     let outs = execute_code_on_kernel(Some(client), sess, &kid, mount_code, true, true, 50).await;
     if !use_saved_kernel {
         client.delete_kernel(sess, &kid).await;
+        sess.kernel_id = None;
     }
     outs
 }

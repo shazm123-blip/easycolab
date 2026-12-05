@@ -22,7 +22,35 @@ final class IOSStudioViewModel: ObservableObject {
         didSet { UserDefaults.standard.set(maskServerURL, forKey: "maskServerURL") }
     }
     @Published var colabServerURL: String = UserDefaults.standard.string(forKey: "colabServerURL") ?? "" {
-        didSet { UserDefaults.standard.set(colabServerURL, forKey: "colabServerURL") }
+        didSet {
+            UserDefaults.standard.set(colabServerURL, forKey: "colabServerURL")
+            let normNew = colabServerURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !normNew.isEmpty {
+                let savedMap = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
+                if let saved = savedMap[normNew], !saved.isEmpty, adminPassword != saved {
+                    adminPassword = saved
+                }
+            }
+        }
+    }
+    @Published var adminPassword: String = {
+        let rawURL = (UserDefaults.standard.string(forKey: "colabServerURL") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let savedMap = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
+        return savedMap[rawURL] ?? ""
+    }() {
+        didSet {
+            let norm = normalizedBaseURL
+            guard !norm.isEmpty else { return }
+            var savedMap = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
+            if adminPassword.isEmpty {
+                savedMap.removeValue(forKey: norm)
+            } else {
+                savedMap[norm] = adminPassword
+            }
+            UserDefaults.standard.set(savedMap, forKey: "adminPasswordsByURL")
+        }
     }
     @Published var hfToken: String = UserDefaults.standard.string(forKey: "hfToken") ?? "" {
         didSet { UserDefaults.standard.set(hfToken, forKey: "hfToken") }
@@ -449,6 +477,33 @@ final class IOSStudioViewModel: ObservableObject {
         return nil
     }
 
+    func bundledRuntimeAuthData() -> Data? {
+        for name in ["runtime_auth.py", "easycolab_runtime_auth.txt"] {
+            if let url = bundledResourceURL(name), let data = try? Data(contentsOf: url), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private static func generateURLSafeAdminPassword() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    func adminRequest(_ url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        let pw = adminPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pw.isEmpty, let authData = "easycolab:\(pw)".data(using: .utf8) {
+            req.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
     func exportableNotebookURL() -> URL? {
         if let direct = bundledResourceURL("EasyColab_Server.ipynb") {
             return direct
@@ -652,11 +707,18 @@ final class IOSStudioViewModel: ObservableObject {
         }
 
         let gpu = wakeGPUChoice
+        let deployPassword = Self.generateURLSafeAdminPassword()
+        let runtimeAuthData = bundledRuntimeAuthData()
         liveConsoleLines = [L("[原生唤醒] 正在请求分配 \(gpu) 实例并自动部署服务端...", "[Native Wake] Provisioning \(gpu) VM & deploying server engine...")]
         statusMessage = liveConsoleLines[0]
 
         do {
-            let tunnelURL = try await ColabNativeBridge.shared.wakeAndDeploy(gpuType: gpu, appPyData: appPyData) { [weak self] line in
+            let tunnelURL = try await ColabNativeBridge.shared.wakeAndDeploy(
+                gpuType: gpu,
+                appPyData: appPyData,
+                runtimeAuthPyData: runtimeAuthData,
+                adminPassword: runtimeAuthData != nil ? deployPassword : ""
+            ) { [weak self] line in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let clean = stripEmoji(line)
@@ -666,6 +728,9 @@ final class IOSStudioViewModel: ObservableObject {
                 }
             }
             colabServerURL = tunnelURL
+            if runtimeAuthData != nil {
+                adminPassword = deployPassword
+            }
             liveConsoleLines.append(L("成功建立加密隧道: \(maskedURLDisplay(tunnelURL))", "Public tunnel active: \(maskedURLDisplay(tunnelURL))"))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             showToast(L("\(gpu) 实例已唤醒就绪！", "\(gpu) Runtime Ready!"))
@@ -684,24 +749,36 @@ final class IOSStudioViewModel: ObservableObject {
         statusMessage = L("正在释放全部云端 Colab 实例并归零计费...", "Terminating all cloud Colab VMs & stopping billing...")
         let base = normalizedBaseURL
         if !base.isEmpty, let url = URL(string: "\(base)/minimax_api/disconnect") {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.timeoutInterval = 8
             _ = try? await URLSession.shared.data(for: req)
         }
+        var confirmedStopped = true
         if cliLoggedIn {
             let res = await ColabNativeBridge.shared.stopAll()
-            officialCUBalance = res.paidBalance ?? officialCUBalance
-            officialBurnRate = res.burnRateHourly ?? 0.0
+            if let bal = res.paidBalance { officialCUBalance = bal }
+            if let rate = res.burnRateHourly { officialBurnRate = rate }
             activeVMCount = res.activeAssignments
-            statusMessage = res.message ?? L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
-            showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
+            confirmedStopped = res.ok && res.activeAssignments == 0
+            if confirmedStopped {
+                officialBurnRate = res.burnRateHourly ?? 0.0
+                statusMessage = res.message ?? L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
+                showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
+            } else {
+                statusMessage = res.message ?? L("未能确认云端实例已释放，请重试或前往 Colab 确认停机。", "Could not verify cloud VM termination; please retry or check Colab.")
+                showToast(L("停机未确认，请重试", "Shutdown unconfirmed, retry"))
+            }
         } else {
             statusMessage = L("已向服务端发送释放关机指令。", "Sent shutdown command to cloud runtime.")
         }
-        pendingJobId = nil
-        resetStaleRemoteRuntimeState(reason: "")
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        if confirmedStopped {
+            pendingJobId = nil
+            resetStaleRemoteRuntimeState(reason: "")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
     }
 
     // MARK: - Telemetry & Model Management
@@ -801,7 +878,7 @@ final class IOSStudioViewModel: ObservableObject {
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/select_model") else { return }
         do {
-            var req = URLRequest(url: url)
+            var req = adminRequest(url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: ["model_id": modelId])
@@ -944,7 +1021,7 @@ final class IOSStudioViewModel: ObservableObject {
         statusMessage = L("正在中断云端 GPU 推理任务...", "Aborting cloud GPU inference...")
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/cancel") else { return }
-        var req = URLRequest(url: url)
+        var req = adminRequest(url)
         req.httpMethod = "POST"
         req.timeoutInterval = 12
         if let (data, _) = try? await URLSession.shared.data(for: req),
@@ -954,7 +1031,32 @@ final class IOSStudioViewModel: ObservableObject {
         statusMessage = L("已停止当前生成任务。", "Stopped current generation job.")
     }
 
+    private static func normalizedJPEGData(from image: UIImage, maxEdge: CGFloat = 1920, quality: CGFloat = 0.90) -> Data? {
+        let origSize = image.size
+        guard origSize.width > 0, origSize.height > 0 else {
+            return image.jpegData(compressionQuality: quality)
+        }
+        let longest = max(origSize.width, origSize.height)
+        let scale = longest > maxEdge ? (maxEdge / longest) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (origSize.width * scale).rounded()),
+            height: max(1, (origSize.height * scale).rounded())
+        )
+        if scale >= 1.0 && image.imageOrientation == .up {
+            return image.jpegData(compressionQuality: quality)
+        }
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: fmt)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return normalized.jpegData(compressionQuality: quality)
+    }
+
     func startGeneration() async {
+        guard !isGenerating else { return }
         let promptTrimmed = visualPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !promptTrimmed.isEmpty else {
             statusMessage = L("请先输入提示词或对话内容！", "Please enter a prompt first!")
@@ -972,12 +1074,15 @@ final class IOSStudioViewModel: ObservableObject {
             return
         }
 
+        isGenerating = true
         await checkColabStatus(silent: true)
         guard isConnected else {
+            isGenerating = false
             statusMessage = L("尚未连接云端 Colab，请先前往「云算力」页唤醒或连接。", "Not connected to Colab. Wake or connect in Cloud tab first.")
             return
         }
         guard isSelectedModelLoadedInVRAM else {
+            isGenerating = false
             statusMessage = allDownloaded
                 ? L("请先点击上方「加载到显存」装载模型。", "Tap 'Load to VRAM' above first.")
                 : L("请先点击「下载权重」并「加载到显存」。", "Tap 'Download Weights' and 'Load to VRAM' first.")
@@ -985,12 +1090,14 @@ final class IOSStudioViewModel: ObservableObject {
         }
 
         let base = normalizedBaseURL
-        guard let submitURL = URL(string: "\(base)/minimax_api/generate") else { return }
+        guard let submitURL = URL(string: "\(base)/minimax_api/generate") else {
+            isGenerating = false
+            return
+        }
 
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let myToken = UUID()
         activeGenerationToken = myToken
-        isGenerating = true
         progressValue = 0.0
         currentJobElapsed = 0.0
         beginIOSBackgroundExecution(name: "EasyColabGenerate")
@@ -1013,7 +1120,7 @@ final class IOSStudioViewModel: ObservableObject {
         }
 
         do {
-            var req = URLRequest(url: submitURL)
+            var req = adminRequest(submitURL)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.timeoutInterval = 30
@@ -1047,10 +1154,10 @@ final class IOSStudioViewModel: ObservableObject {
             ]
             if !chatPayload.isEmpty { payload["chat_messages"] = chatPayload }
             if ["fl2va", "i2v", "i2i_edit", "vlm"].contains(taskModeId) {
-                if let img1 = firstFrameImage, let jpg = img1.jpegData(compressionQuality: 0.90) {
+                if let img1 = firstFrameImage, let jpg = Self.normalizedJPEGData(from: img1, maxEdge: 1920, quality: 0.90) {
                     payload["first_frame_base64"] = jpg.base64EncodedString()
                 }
-                if let img2 = lastFrameImage, let jpg = img2.jpegData(compressionQuality: 0.90) {
+                if taskModeId != "vlm", let img2 = lastFrameImage, let jpg = Self.normalizedJPEGData(from: img2, maxEdge: 1920, quality: 0.90) {
                     payload["last_frame_base64"] = jpg.base64EncodedString()
                 }
             }
@@ -1078,7 +1185,11 @@ final class IOSStudioViewModel: ObservableObject {
             stopLiveGenerationTimer()
             endIOSBackgroundExecution()
             isGenerating = false
-            statusMessage = L("提交生成任务失败: \(error.localizedDescription)", "Failed to submit job: \(error.localizedDescription)")
+            let errText = L("提交生成任务失败: \(error.localizedDescription)", "Failed to submit job: \(error.localizedDescription)")
+            statusMessage = errText
+            if let idx = assistantIdx, idx < chatHistory.count, chatHistory[idx].content.isEmpty {
+                chatHistory[idx].content = errText
+            }
         }
     }
 
@@ -1096,7 +1207,7 @@ final class IOSStudioViewModel: ObservableObject {
             try? await Task.sleep(nanoseconds: intervalNs)
             guard isGenerating && activeGenerationToken == token else { break }
             do {
-                var req = URLRequest(url: pollURL)
+                var req = adminRequest(pollURL)
                 req.timeoutInterval = 30
                 let (data, resp) = try await URLSession.shared.data(for: req)
                 guard isGenerating && activeGenerationToken == token else { break }

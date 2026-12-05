@@ -171,11 +171,15 @@ impl OAuthTokenFile {
 }
 
 fn parse_iso_utc(raw: &str) -> Result<DateTime<Utc>> {
-    let normalized = raw.trim().replace('Z', "+00:00");
+    let trimmed = raw.trim();
+    let normalized = trimmed.replace('Z', "+00:00");
     if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
         return Ok(dt.with_timezone(&Utc));
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M:%S") {
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
         return Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
     }
     Err(anyhow!("Invalid ISO timestamp: {raw}"))
@@ -195,12 +199,40 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 
 pub fn write_private_file(path: &Path, content: &str) -> Result<()> {
     ensure_private_dir(path)?;
-    fs::write(path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp_name = format!(
+        "{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp_path, content)?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    write_res?;
     Ok(())
 }
 
@@ -324,7 +356,11 @@ pub fn extract_auth_code(raw_input: &str) -> Result<String> {
         return Err(anyhow!("Empty authorization code"));
     }
     if trimmed.contains(":/") || trimmed.contains("code=") || trimmed.contains("error=") {
-        if let Ok(parsed) = url::Url::parse(trimmed) {
+        let parsed = url::Url::parse(trimmed).or_else(|_| {
+            let query_part = trimmed.trim_start_matches('?');
+            url::Url::parse(&format!("https://local.invalid/?{query_part}"))
+        });
+        if let Ok(parsed) = parsed {
             for (k, v) in parsed.query_pairs() {
                 if k == "error" && !v.is_empty() {
                     return Err(anyhow!("{v}"));
@@ -651,5 +687,22 @@ mod tests {
         assert!(conf.contains("[easycolab_gdrive]"));
         assert!(conf.contains("1234567890-customapp.apps.googleusercontent.com"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_auth_code_bare_query_and_error() {
+        assert_eq!(extract_auth_code("?code=4/0AbcXYZ&scope=email").unwrap(), "4/0AbcXYZ");
+        assert_eq!(extract_auth_code("code=4/0BareCode&state=s1").unwrap(), "4/0BareCode");
+        assert!(extract_auth_code("error=access_denied&state=s1").is_err());
+        assert_eq!(
+            extract_auth_code("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0FullUrl").unwrap(),
+            "4/0FullUrl"
+        );
+    }
+
+    #[test]
+    fn test_parse_iso_utc_fractional_naive() {
+        let dt = parse_iso_utc("2026-11-29T12:34:56.123456").unwrap();
+        assert_eq!(dt.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-11-29T12:34:56");
     }
 }

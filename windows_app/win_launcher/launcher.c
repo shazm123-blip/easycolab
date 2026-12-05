@@ -63,20 +63,49 @@ static BOOL is_headless_python_flag(const wchar_t *arg) {
     return FALSE;
 }
 
-static void append_quoted_arg(wchar_t *buf, size_t cap, const wchar_t *arg) {
-    wcsncat(buf, L" \"", cap - wcslen(buf) - 1);
-    for (const wchar_t *p = arg; *p; ++p) {
-        if (*p == L'"') {
-            wcsncat(buf, L"\\\"", cap - wcslen(buf) - 1);
-        } else {
-            size_t len = wcslen(buf);
-            if (len + 2 < cap) {
-                buf[len] = *p;
-                buf[len + 1] = L'\0';
+static BOOL append_wchar(wchar_t *buf, size_t cap, size_t *pos, wchar_t ch) {
+    if (*pos + 1 >= cap) {
+        return FALSE;
+    }
+    buf[(*pos)++] = ch;
+    buf[*pos] = L'\0';
+    return TRUE;
+}
+
+static BOOL append_quoted_arg(wchar_t *buf, size_t cap, const wchar_t *arg) {
+    size_t pos = wcslen(buf);
+    if (!append_wchar(buf, cap, &pos, L' ') || !append_wchar(buf, cap, &pos, L'"')) {
+        return FALSE;
+    }
+    const wchar_t *p = arg;
+    while (*p) {
+        size_t num_bs = 0;
+        while (*p == L'\\') {
+            ++num_bs;
+            ++p;
+        }
+        if (*p == L'\0') {
+            // Double all trailing backslashes so they do not escape the closing quote.
+            for (size_t i = 0; i < num_bs * 2; ++i) {
+                if (!append_wchar(buf, cap, &pos, L'\\')) return FALSE;
             }
+            break;
+        } else if (*p == L'"') {
+            // Double backslashes before an embedded quote, then escape the quote itself.
+            for (size_t i = 0; i < num_bs * 2 + 1; ++i) {
+                if (!append_wchar(buf, cap, &pos, L'\\')) return FALSE;
+            }
+            if (!append_wchar(buf, cap, &pos, L'"')) return FALSE;
+            ++p;
+        } else {
+            for (size_t i = 0; i < num_bs; ++i) {
+                if (!append_wchar(buf, cap, &pos, L'\\')) return FALSE;
+            }
+            if (!append_wchar(buf, cap, &pos, *p)) return FALSE;
+            ++p;
         }
     }
-    wcsncat(buf, L"\"", cap - wcslen(buf) - 1);
+    return append_wchar(buf, cap, &pos, L'"');
 }
 
 static int spawn_headless_python(const wchar_t *py_console_exe, wchar_t *cmdline) {
@@ -126,9 +155,16 @@ static int run_bridge_cli(
     wchar_t *cmdline = (wchar_t *)calloc(cap, sizeof(wchar_t));
     if (!cmdline) return 1;
 
-    _snwprintf(cmdline, cap - 1, L"\"%s\" -X utf8 \"%s\"", py_console_exe, bridge_py);
+    int written = _snwprintf(cmdline, cap - 1, L"\"%s\" -X utf8 \"%s\"", py_console_exe, bridge_py);
+    if (written < 0 || (size_t)written >= cap - 1) {
+        free(cmdline);
+        return 1;
+    }
     for (int i = 2; i < argc; ++i) {
-        append_quoted_arg(cmdline, cap, wargv[i]);
+        if (!append_quoted_arg(cmdline, cap, wargv[i])) {
+            free(cmdline);
+            return 1;
+        }
     }
     int rc = spawn_headless_python(py_console_exe, cmdline);
     free(cmdline);
@@ -144,9 +180,16 @@ static int run_python_passthrough(
     wchar_t *cmdline = (wchar_t *)calloc(cap, sizeof(wchar_t));
     if (!cmdline) return 1;
 
-    _snwprintf(cmdline, cap - 1, L"\"%s\" -X utf8", py_console_exe);
+    int written = _snwprintf(cmdline, cap - 1, L"\"%s\" -X utf8", py_console_exe);
+    if (written < 0 || (size_t)written >= cap - 1) {
+        free(cmdline);
+        return 1;
+    }
     for (int i = 1; i < argc; ++i) {
-        append_quoted_arg(cmdline, cap, wargv[i]);
+        if (!append_quoted_arg(cmdline, cap, wargv[i])) {
+            free(cmdline);
+            return 1;
+        }
     }
     int rc = spawn_headless_python(py_console_exe, cmdline);
     free(cmdline);
@@ -158,7 +201,7 @@ static BOOL CALLBACK activate_existing_window_cb(HWND hwnd, LPARAM lParam) {
     if (!IsWindowVisible(hwnd)) return TRUE;
     wchar_t title[256];
     int len = GetWindowTextW(hwnd, title, 255);
-    if (len > 0 && wcsstr(title, L"EasyColab") != NULL) {
+    if (len > 0 && wcsstr(title, L"EasyColab Studio") != NULL) {
         if (IsIconic(hwnd)) {
             ShowWindow(hwnd, SW_RESTORE);
         }
@@ -197,14 +240,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     wchar_t pyside_dir[4096];
     wchar_t shiboken_dir[4096];
 
-    _snwprintf(internal_dir, 4095, L"%s\\_internal", exe_dir);
-    _snwprintf(runtime_dir, 4095, L"%s\\runtime", internal_dir);
-    _snwprintf(py_dll_path, 4095, L"%s\\python312.dll", runtime_dir);
-    _snwprintf(py_console_exe, 4095, L"%s\\python.exe", runtime_dir);
-    _snwprintf(entry_py_path, 4095, L"%s\\easycolab_win.py", internal_dir);
-    _snwprintf(bridge_py_path, 4095, L"%s\\colab_bridge.py", internal_dir);
-    _snwprintf(pyside_dir, 4095, L"%s\\site-packages\\PySide6", internal_dir);
-    _snwprintf(shiboken_dir, 4095, L"%s\\site-packages\\shiboken6", internal_dir);
+    _snwprintf(internal_dir, 4095, L"%s\\_internal", exe_dir); internal_dir[4095] = L'\0';
+    _snwprintf(runtime_dir, 4095, L"%s\\runtime", internal_dir); runtime_dir[4095] = L'\0';
+    _snwprintf(py_dll_path, 4095, L"%s\\python312.dll", runtime_dir); py_dll_path[4095] = L'\0';
+    _snwprintf(py_console_exe, 4095, L"%s\\python.exe", runtime_dir); py_console_exe[4095] = L'\0';
+    _snwprintf(entry_py_path, 4095, L"%s\\easycolab_win.py", internal_dir); entry_py_path[4095] = L'\0';
+    _snwprintf(bridge_py_path, 4095, L"%s\\colab_bridge.py", internal_dir); bridge_py_path[4095] = L'\0';
+    _snwprintf(pyside_dir, 4095, L"%s\\site-packages\\PySide6", internal_dir); pyside_dir[4095] = L'\0';
+    _snwprintf(shiboken_dir, 4095, L"%s\\site-packages\\shiboken6", internal_dir); shiboken_dir[4095] = L'\0';
 
     if (!file_exists_w(py_dll_path) || !file_exists_w(entry_py_path)) {
         MessageBoxW(

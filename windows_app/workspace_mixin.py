@@ -1483,14 +1483,19 @@ class WorkspaceMixin:
         oai_base_shown = f"{shown_host}/v1"
         key = self.vm.api_access_key if self.vm.api_key_enabled else "sk-no-key-required"
 
-        if self.vm.selected_model_id == "qwen38_27b_gguf":
-            repo = "unsloth/Qwen3.8-27B-GGUF"
-        elif self.vm.selected_model_id == "qwen38_27b":
-            repo = "Qwen/Qwen3.8-27B"
-        elif "qwen38_27b_gguf" in self.vm.loaded_model_ids and "qwen38_27b" not in self.vm.loaded_model_ids:
-            repo = "unsloth/Qwen3.8-27B-GGUF"
+        active_spec = self.vm.active_model_spec
+        if active_spec.modality == ModelModality.LLM_VLM and active_spec.repo_id:
+            repo = active_spec.repo_id
         else:
-            repo = "Qwen/Qwen3.8-27B"
+            loaded_llm = next(
+                (
+                    m.repo_id
+                    for m in self.vm.all_available_models
+                    if m.modality == ModelModality.LLM_VLM and m.id in self.vm.loaded_model_ids and m.repo_id
+                ),
+                None,
+            )
+            repo = loaded_llm or "Qwen/Qwen3.8-27B"
 
         py_msg = tr("帮我设计一个高并发网关架构", "Design a high-concurrency API gateway architecture")
         oai_curl_msg = tr("用三句话解释量子纠缠", "Explain quantum entanglement in three sentences")
@@ -1575,7 +1580,7 @@ class WorkspaceMixin:
         if not self.api_key_input.hasFocus():
             self.api_key_input.setText(self.vm.api_access_key)
 
-        disp_name = "Qwen3.8-27B-GGUF" if "GGUF" in sn["repo"] else "Qwen3.8-27B"
+        disp_name = sn["repo"].split("/")[-1] if "/" in sn["repo"] else sn["repo"]
         if not self.vm.is_qwen_loaded_in_vram:
             self.api_coresident_hint.setText(
                 tr(

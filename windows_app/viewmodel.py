@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -102,6 +103,7 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         self._ui_callback_sig.connect(self._execute_ui_callback)
 
         self._config_path = get_app_config_dir() / "settings.json"
+        self._settings_lock = threading.Lock()
         self._settings = self._load_settings_file()
 
         # ── Language Setting (Default MUST be Simplified Chinese "zh") ──
@@ -300,21 +302,25 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
     def _load_settings_file(self) -> dict:
         if self._config_path.exists():
             try:
-                return json.loads(self._config_path.read_text(encoding="utf-8"))
+                data = json.loads(self._config_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
             except Exception:
                 return {}
         return {}
 
     def _save_setting(self, key: str, value: Any) -> None:
-        self._settings[key] = value
-        try:
-            self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            self._config_path.write_text(
-                json.dumps(self._settings, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+        with self._settings_lock:
+            self._settings[key] = value
+            payload = json.dumps(self._settings, ensure_ascii=False, indent=2)
+            try:
+                self._config_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self._config_path.with_name(
+                    f"{self._config_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                )
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, self._config_path)
+            except Exception:
+                pass
 
     def toggle_dark_mode(self) -> None:
         self.dark_mode = not self.dark_mode
@@ -425,6 +431,8 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         cleaned = (url or "").strip()
         if cleaned != self.colab_server_url:
             self._remote_api_key_synced = False
+            self._remote_context_synced = False
+            self._remote_idle_synced = False
             self.colab_server_url = cleaned
             self._save_setting("colabServerURL", cleaned)
             self.state_changed.emit()
@@ -493,11 +501,14 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
         self._save_setting("adminPasswordsByURL", passwords)
 
     def _admin_request(self, method: str, url: str, **kwargs):
-        address = self.normalized_base_url
-        password = self._settings.get("adminPasswordsByURL", {}).get(address, "")
+        parsed = urllib.parse.urlsplit(url)
+        target_base = f"{parsed.scheme}://{parsed.netloc}".rstrip("/") if parsed.scheme and parsed.netloc else self.normalized_base_url
+        with self._settings_lock:
+            passwords = self._settings.get("adminPasswordsByURL", {})
+            password = passwords.get(target_base, "") or passwords.get(self.normalized_base_url, "")
         if not password:
             raise ValueError("Enter the management password or use Wake & Deploy")
-        with _AdminSession(address) as session:
+        with _AdminSession(target_base) as session:
             return session.request(method, url, auth=("easycolab", password), **kwargs)
 
     @property
@@ -1405,11 +1416,25 @@ class EasyColabViewModel(ViewModelServicesMixin, QObject):
     def _download_media_to_local(self, base_url: str, rel_or_abs_url: str, filename: str, elapsed: Optional[float]) -> Optional[Path]:
         full_url = rel_or_abs_url if rel_or_abs_url.startswith("http") else f"{base_url}{rel_or_abs_url}"
         save_dir = get_local_save_dir()
-        safe_name = Path(filename).name
-        dst = save_dir / safe_name
+        raw_name = Path((filename or "").replace("\\", "/")).name
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(" .")
+        if not safe_name or safe_name in (".", ".."):
+            return None
+        dst = (save_dir / safe_name).resolve()
+        if dst.parent != save_dir.resolve():
+            return None
         r = self._admin_request("GET", full_url, timeout=180)
         if r.status_code == 200 and r.content:
-            dst.write_bytes(r.content)
+            tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
+            try:
+                tmp_dst.write_bytes(r.content)
+                os.replace(str(tmp_dst), str(dst))
+            finally:
+                if tmp_dst.exists():
+                    try:
+                        tmp_dst.unlink()
+                    except OSError:
+                        pass
             if elapsed is not None and elapsed > 0:
                 self.media_elapsed_map[safe_name] = float(elapsed)
                 self._save_setting("mediaElapsedSecondsMap", self.media_elapsed_map)

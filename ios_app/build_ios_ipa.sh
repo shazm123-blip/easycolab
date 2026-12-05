@@ -22,7 +22,7 @@ rm -rf "${BUILD_ROOT}"
 mkdir -p "${APP_BUNDLE}"
 
 # 1. Bundle cloud engine & notebook resources into EasyColab.app
-for res_file in "VERSION" "app.py" "EasyColab_Server.ipynb"; do
+for res_file in "VERSION" "app.py" "runtime_auth.py" "EasyColab_Server.ipynb"; do
     if [ -f "${PROJECT_ROOT}/${res_file}" ]; then
         cp -f "${PROJECT_ROOT}/${res_file}" "${APP_BUNDLE}/${res_file}"
     fi
@@ -100,7 +100,33 @@ func renderIOSIcon(size: Int, filename: String) {
     c.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
 
-    let pngData = rep.representation(using: .png, properties: [:])!
+    // Strip alpha channel into opaque 24-bit RGB PNG (required by App Store Connect for iOS App Icons)
+    let opaqueRep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: size,
+        pixelsHigh: size,
+        bitsPerSample: 8,
+        samplesPerPixel: 3,
+        hasAlpha: false,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: size * 3,
+        bitsPerPixel: 24
+    )!
+    if let src = rep.bitmapData, let dst = opaqueRep.bitmapData {
+        let srcBPR = rep.bytesPerRow
+        let dstBPR = opaqueRep.bytesPerRow
+        for y in 0..<size {
+            let sRow = src + y * srcBPR
+            let dRow = dst + y * dstBPR
+            for x in 0..<size {
+                dRow[x * 3 + 0] = sRow[x * 4 + 0]
+                dRow[x * 3 + 1] = sRow[x * 4 + 1]
+                dRow[x * 3 + 2] = sRow[x * 4 + 2]
+            }
+        }
+    }
+    let pngData = opaqueRep.representation(using: .png, properties: [:])!
     try! pngData.write(to: URL(fileURLWithPath: "\(outDir)/\(filename)"))
 }
 

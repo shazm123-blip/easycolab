@@ -1165,6 +1165,53 @@ enum LocalRuntimePaths {
         appSupportDir.appendingPathComponent("venv", isDirectory: true)
     }
 
+    private static func isCompatibleMachOBinary(atPath path: String) -> Bool {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? fh.close() }
+        guard let header = try? fh.read(upToCount: 64), header.count >= 8 else { return false }
+
+        func readUInt32BE(_ offset: Int) -> UInt32 {
+            header.subdata(in: offset..<(offset + 4)).withUnsafeBytes {
+                UInt32(bigEndian: $0.load(as: UInt32.self))
+            }
+        }
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            header.subdata(in: offset..<(offset + 4)).withUnsafeBytes {
+                UInt32(littleEndian: $0.load(as: UInt32.self))
+            }
+        }
+
+        #if arch(arm64)
+        let targetCPU: UInt32 = 0x0100000C // CPU_TYPE_ARM64
+        #elseif arch(x86_64)
+        let targetCPU: UInt32 = 0x01000007 // CPU_TYPE_X86_64
+        #else
+        return true
+        #endif
+
+        let magicBE = readUInt32BE(0)
+        // Single-arch 64-bit little-endian Mach-O (MH_MAGIC_64 = 0xFEEDFACF -> BE 0xCFFAEDFE)
+        if magicBE == 0xCFFAEDFE {
+            return readUInt32LE(4) == targetCPU
+        }
+        // Universal / Fat binary (FAT_MAGIC = 0xCAFEBABE, FAT_MAGIC_64 = 0xCAFEBABF)
+        if magicBE == 0xCAFEBABE || magicBE == 0xCAFEBABF {
+            let nfat = Int(readUInt32BE(4))
+            let stride = (magicBE == 0xCAFEBABF) ? 32 : 20
+            guard nfat > 0 && nfat <= 8, let full = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+                  full.count >= 8 + nfat * stride else { return false }
+            for i in 0..<nfat {
+                let off = 8 + i * stride
+                let cputype = full.subdata(in: off..<(off + 4)).withUnsafeBytes {
+                    UInt32(bigEndian: $0.load(as: UInt32.self))
+                }
+                if cputype == targetCPU { return true }
+            }
+            return false
+        }
+        return false
+    }
+
     static func findRustBridgeBinary() -> String? {
         let env = ProcessInfo.processInfo.environment
         if env["EASYCOLAB_USE_PYTHON_BRIDGE"] == "1" {
@@ -1182,7 +1229,7 @@ enum LocalRuntimePaths {
             candidates.append(repo.appendingPathComponent("rust/easycolab-bridge/target/release/easycolab-bridge").path)
             candidates.append(repo.appendingPathComponent("rust/easycolab-bridge/target/debug/easycolab-bridge").path)
         }
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
+        return candidates.first { fm.isExecutableFile(atPath: $0) && isCompatibleMachOBinary(atPath: $0) }
     }
 
     static func subprocessEnvironmentWithSystemProxy() -> [String: String] {
@@ -1231,8 +1278,8 @@ enum LocalRuntimePaths {
             let check = Process()
             check.executableURL = URL(fileURLWithPath: py)
             check.arguments = ["-c", "import colab_cli, colab_cli.auth, google.auth, google_auth_oauthlib.flow, requests, websocket"]
-            check.standardOutput = Pipe()
-            check.standardError = Pipe()
+            check.standardOutput = FileHandle.nullDevice
+            check.standardError = FileHandle.nullDevice
             if (try? check.run()) != nil {
                 check.waitUntilExit()
                 if check.terminationStatus == 0 {
